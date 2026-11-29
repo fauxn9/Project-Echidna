@@ -1365,6 +1365,37 @@ pub(crate) fn read_from(layout: &leonida_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Kachow: the finest level a host copy of a placed 2D texture may hold
+/// (`LEONIDA_TEXTURE_MAX=<texels>`, unset: no cap): the first level no side
+/// of which is longer, so a texture of 4096 texels a side is held from its
+/// 1024 level on with `1024`. The video memory it frees goes to copies of
+/// title buffers on the card (`LEONIDA_CARD_BUFFERS_MB`), which spare the
+/// CPU's snapshots and the bus: on a 6 GB RTX 2060 (Kachow c01afa04, the
+/// prison, 1024 and 1536 MiB of buffer copies) 84 -> 74 ms a frame, the
+/// CPU's compares of what shaders wrote 85 -> 0 MB a frame; 512 gave nothing
+/// more. After Belobug/VIctory-Belobug-AMD, whose streamed textures are
+/// capped at 1024 texels.
+#[cfg(windows)]
+fn cap_level(desc: &ResourceDesc) -> u32 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let most = std::env::var("LEONIDA_TEXTURE_MAX").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m >= 16).unwrap_or(0);
+        if most != 0 {
+            tracing::info!(texels = most, "placed textures are held from the level no longer than this on (LEONIDA_TEXTURE_MAX)");
+        }
+        most
+    });
+    if most == 0 || desc.mip_levels <= 1 {
+        return 0;
+    }
+    let side = desc.width.max(u64::from(desc.height));
+    let mut level = 0u32;
+    while (side >> level) > most && level + 1 < u32::from(desc.mip_levels) {
+        level += 1;
+    }
+    level
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
@@ -1448,6 +1479,8 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    // Kachow: a view of finer levels than the cap is held from the cap on.
+    let first = first.max(cap_level(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -1747,7 +1780,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
+            // Kachow: never finer than the cap (`LEONIDA_TEXTURE_MAX`), viewed or not.
+            let capped = cap_level(&r.desc);
+            let first = match wanted.min(viewed) {
+                u32::MAX => capped,
+                first => first.max(capped),
+            };
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
             }

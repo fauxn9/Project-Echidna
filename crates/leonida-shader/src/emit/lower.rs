@@ -1605,12 +1605,22 @@ thread_local! {
 }
 
 /// The bits of [`super::rdna`] that count on this host.
+///
+/// Kachow: `LEONIDA_FAST_FLOAT=1` takes them on other hosts too (an NVIDIA
+/// card): their only difference from the forms spelled out is the sign of
+/// a zero (`MAX_MIN`, `LEGACY`), and `v_fract_f32` of what is not a finite
+/// number. On the RTX 2060 the spelled-out products are a fmul, two
+/// compares, an or and a select each: 1,929 of them in the peds' skinning
+/// alone (Kachow 44d0bdcf, the prison at 720p: median 73 -> 71 ms a frame).
+/// The shader cache keys on it (the build script lists every switch here).
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    static ANY_HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let any_host = *ANY_HOST.get_or_init(|| std::env::var_os("LEONIDA_FAST_FLOAT").is_some_and(|v| v == "1"));
+    if any_host || HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
 }
 
 /// The refusal of a first half of an interpolation whose result is read

@@ -845,12 +845,28 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
+///
+/// Kachow: an entry `@<file>` stands for the hashes in that file (separated
+/// by commas, spaces or lines): lists longer than an environment variable
+/// holds, such as the 1,822 shadow-map programs `jouer.ps1 -SansOmbres`
+/// leaves out (Kachow's `VICTORY_SKIP_WITHOUT_RT=@<file>`, 2026-11-26).
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
+    let mut entries: Vec<String> = Vec::new();
+    for entry in value.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+        match entry.strip_prefix('@') {
+            Some(file) => match std::fs::read_to_string(file.trim()) {
+                Ok(text) => entries.extend(
+                    text.split([',', '\n', '\r', ' ', '\t']).map(str::trim).filter(|hash| !hash.is_empty()).map(str::to_owned),
+                ),
+                Err(error) => tracing::warn!(file, %error, "LEONIDA_SKIP_PIPELINES: the file could not be read"),
+            },
+            None => entries.push(entry.to_owned()),
+        }
+    }
+    entries
+        .iter()
+        .map(String::as_str)
         .filter_map(|hash| {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Some(hash.to_ascii_lowercase())
@@ -874,7 +890,11 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LEONIDA_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value).into_iter().collect()
+        let hashes: std::collections::HashSet<String> = parse_skip_hashes(&value).into_iter().collect();
+        if !hashes.is_empty() {
+            tracing::info!(shaders = hashes.len(), "programs left out (LEONIDA_SKIP_PIPELINES)");
+        }
+        hashes
     });
     if hashes.is_empty() {
         return None;

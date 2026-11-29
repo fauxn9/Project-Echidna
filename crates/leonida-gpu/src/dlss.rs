@@ -268,7 +268,11 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
             NVSDK_NGX_Parameter_SetI(p, name!("DLSS.Enable.Output.Subrects"), 0);
             // LOCAL (11/26): `LEONIDA_DLSS_PRESET=J|K|L|M`: the model, for every mode (unset:
             // the DLL's default; 310.9.16 uses K, the DLSS 4 transformer model, for Quality).
+            // Kachow: E and F, the CNN models, too: lighter than the transformer ones on an RTX 20
+            // card (fewer tensor cores, less memory), at a softer picture.
             let preset: c_uint = match std::env::var("LEONIDA_DLSS_PRESET").as_deref().map(str::trim) {
+                Ok("E") => 5,
+                Ok("F") => 6,
                 Ok("J") => 10,
                 Ok("K") => 11,
                 Ok("L") => 12,
