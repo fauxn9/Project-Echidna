@@ -254,6 +254,26 @@ fn stale(put_by: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize {
     put_by.take_while(|&t| now.saturating_sub(t) > max_age).count()
 }
 
+/// Kachow: whether a submitted list is left without a host side until the
+/// title resets it, which then takes one ([`fresh_list`]), instead of one
+/// made ready for it at the submission (`LEONIDA_LAZY_LISTS=1`; off by
+/// default). A host list holds its allocators' command memory (~0.68 MB of
+/// private memory each): every list of the title that waits for its next
+/// reset held one for nothing. Kachow d44eeede, the prison on a 16 GB PC:
+/// private memory median 18,232 -> 17,596 MB, peak 19,636 -> 18,581 MB, the
+/// frame rate as before.
+#[cfg(windows)]
+pub(crate) fn lazy_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_LAZY_LISTS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a submitted list waits for its reset without a host side (LEONIDA_LAZY_LISTS=1)");
+        }
+        on
+    })
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `LEONIDA_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -433,16 +453,22 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let taken = if lazy_lists() {
+            // Kachow: its reset takes one ([`lazy_lists`]).
+            list.host.take()
+        } else {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is
+            // a reset, which wants it closed.
+            fresh.close();
+            list.host.replace(fresh)
+        };
+        let Some(host) = taken else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -525,17 +551,27 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
+        let fresh = if lazy_lists() {
+            // Kachow: its reset takes one ([`lazy_lists`]).
+            None
+        } else {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is
+            // a reset, which wants it closed.
+            fresh.close();
+            Some(fresh)
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let taken = match fresh {
+                Some(fresh) => (*list).host.replace(fresh),
+                None => (*list).host.take(),
+            };
+            let Some(host) = taken else {
                 continue;
             };
             let uploads =
@@ -734,6 +770,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Kachow: submitted without a host side ([`lazy_lists`]): one from the
+        // pool, closed so that the reset below opens it as it opens any.
+        if list.host.is_none()
+            && let Some(fresh) = fresh_list()
+        {
+            fresh.close();
+            list.host = Some(fresh);
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
