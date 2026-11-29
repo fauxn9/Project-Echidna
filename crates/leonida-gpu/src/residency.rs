@@ -18,6 +18,8 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Kachow: the physical memory free, sampled with [`AVAILABLE_COMMIT`].
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -52,8 +54,27 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+/// Kachow: the physical memory a new staging buffer for speculative texture
+/// work leaves free, at least (`LEONIDA_STAGING_RAM_RESERVE_MB`; unset: none,
+/// as before). Windows commits such a buffer from the page file as readily
+/// as from memory: on a 16 GB PC the title and its copies then page each
+/// other out (the first run of the mandy base on the RTX 2060 PC, 29/11: a
+/// median 351 MB free, 1,100 pages read from the disk a second). Kachow kept
+/// 2,048 MB (Codex, 26/11). Only buffers ahead of need are refused: what a
+/// draw needs is uploaded as before, from the pool's free ranges or later.
+fn physical_reserve() -> u64 {
+    static RESERVE: OnceLock<u64> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("LEONIDA_STAGING_RAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.saturating_mul(MIB))
+    })
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -165,7 +186,8 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
         count(SAID_GROWTH_REFUSED_FAILURE);
         return false;
     }
-    let allowed = has_growth_reserve(sample_commit(now), bake);
+    let allowed = has_growth_reserve(sample_commit(now), bake)
+        && AVAILABLE_PHYSICAL.load(Ordering::Relaxed) >= physical_reserve();
     if !allowed {
         count(SAID_GROWTH_REFUSED_RESERVE);
     }
