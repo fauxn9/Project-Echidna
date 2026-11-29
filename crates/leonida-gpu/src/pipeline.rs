@@ -722,8 +722,10 @@ struct Pipeline {
     #[cfg(windows)]
     builder: bool,
     /// Whether the skip list leaves this pipeline out ([`is_skipped`]), kept
-    /// from the first time it is asked ([`kept_answer`]).
-    #[cfg(all(windows, feature = "diagnostics"))]
+    /// from the first time it is asked ([`kept_answer`]). Kachow: in every
+    /// build, not only with diagnostics (the skip list fixes the water and
+    /// spares the BVH skinning: a release build needs it too).
+    #[cfg(windows)]
     skip: std::sync::atomic::AtomicU8,
     /// Which of the sets tried in turns name one of its shaders ([`skip_tried`]): a bit each,
     /// and bit 7 once asked.
@@ -850,7 +852,7 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// by commas, spaces or lines): lists longer than an environment variable
 /// holds, such as the 1,822 shadow-map programs `jouer.ps1 -SansOmbres`
 /// leaves out (Kachow's `VICTORY_SKIP_WITHOUT_RT=@<file>`, 2026-11-26).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
     for entry in value.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
@@ -881,7 +883,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     // Leonida: a set, not a list. The launcher skips some 1,034 ray-tracing shaders, and every draw and dispatch
     // asks here (diagnostics builds, which are the ones played): a scan of the list for each of the pipeline's
@@ -908,7 +910,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 /// A yes or no asked once and kept in `cell` (0: not asked yet, 1: no, 2:
 /// yes): `ask` runs the first time only. (Two threads that ask at once both
 /// run it and store the same answer.)
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[cfg(any(windows, test))]
 fn kept_answer(cell: &std::sync::atomic::AtomicU8, ask: impl FnOnce() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     match cell.load(Relaxed) {
@@ -973,12 +975,13 @@ fn skip_tried(p: &Pipeline) -> bool {
 /// From aki-gta6/aki-runtime f8cdc2d (Aki-Developer), GPL-3.0 (there the
 /// list can change while the title runs, and the answer is kept by the
 /// list's count of changes).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let p = pipeline(this);
+    #[cfg(feature = "diagnostics")]
     if skip_tried(p) {
         return true;
     }
@@ -1069,7 +1072,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         skip: std::sync::atomic::AtomicU8::new(0),
         #[cfg(all(windows, feature = "diagnostics"))]
         skip_try: std::sync::atomic::AtomicU8::new(0),
