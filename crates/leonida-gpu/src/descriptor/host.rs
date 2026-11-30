@@ -41,35 +41,51 @@ impl Slots {
         })
     }
 
-    fn of(n: usize, mut bits: u64, out: &mut Vec<u32>, which: &impl Fn(u32) -> bool) {
+    fn append(n: usize, mut bits: u64, out: &mut Vec<u32>) {
         while bits != 0 {
-            let slot = n as u32 * 64 + bits.trailing_zeros();
+            out.push(n as u32 * 64 + bits.trailing_zeros());
             bits &= bits - 1;
-            if which(slot) {
-                out.push(slot);
-            }
         }
     }
 
-    /// Those that `which` says, in order.
-    fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+    /// Slots selected by the same mask in each word, in order.
+    fn all(&self, mask: u64) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
+            Self::append(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out);
         }
         out
+    }
+
+    fn take_word(bits: &std::sync::atomic::AtomicU64) -> u64 {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if bits.load(Acquire) == 0 { 0 } else { bits.swap(0, AcqRel) }
     }
 
     /// All of them, and none is left.
     fn take(&self) -> Vec<u32> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            if bits.load(Acquire) != 0 {
-                Self::of(n, bits.swap(0, AcqRel), &mut out, &|_| true);
-            }
+            Self::append(n, Self::take_word(bits), &mut out);
         }
         out
+    }
+
+    /// Drain the written slots and include the selected active slots once.
+    fn take_with(&self, active: &Self, mask: u64) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        debug_assert_eq!(self.0.len(), active.0.len());
+        let mut out = Vec::new();
+        for (n, (changed, active)) in self.0.iter().zip(&active.0).enumerate() {
+            let changed = Self::take_word(changed);
+            Self::append(n, changed | (active.load(Acquire) & mask), &mut out);
+        }
+        out
+    }
+
+    fn part_mask(part: u32, parts: u32) -> u64 {
+        debug_assert!(parts.is_power_of_two() && parts <= 64 && part < parts);
+        (0..64).step_by(parts as usize).fold(0, |mask, bit| mask | (1u64 << bit)) << part
     }
 }
 
@@ -3256,13 +3272,18 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.all(|_| true)
+        self.buffers.all(u64::MAX)
     }
 
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+        self.buffers.all(Slots::part_mask(part, parts))
+    }
+
+    /// Changed buffer slots and the active slots of this part, in order.
+    pub(crate) fn buffer_slots_to_sweep(&self, part: u32, parts: u32) -> Vec<u32> {
+        self.changed.take_with(&self.buffers, Slots::part_mask(part, parts))
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -7075,11 +7096,99 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         for slot in [199, 0, 64, 63, 130, 64] {
             set.put(slot);
         }
-        assert_eq!(set.all(|_| true), [0, 63, 64, 130, 199]);
-        assert_eq!(set.all(|slot| slot % 2 == 0), [0, 64, 130]);
+        assert_eq!(set.all(u64::MAX), [0, 63, 64, 130, 199]);
+        assert_eq!(set.all(Slots::part_mask(0, 2)), [0, 64, 130]);
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());
+    }
+
+    #[test]
+    fn rotation_includes_changes_once_even_if_the_buffer_is_gone() {
+        let active = Slots::new(200);
+        let changed = Slots::new(200);
+        for slot in [0, 1, 63, 64, 65, 128, 191, 199] {
+            active.put(slot);
+        }
+        for slot in [63, 64, 128, 199] {
+            changed.put(slot);
+        }
+        active.remove(128);
+        let first = Slots::part_mask(0, 16);
+        assert_eq!(changed.take_with(&active, first), [0, 63, 64, 128, 199]);
+        assert_eq!(changed.take_with(&active, first), [0, 64]);
+        let last = Slots::part_mask(15, 16);
+        assert_eq!(changed.take_with(&active, last), [63, 191]);
+    }
+
+    /// The slots a spread pass looked at before [`Slots::take_with`]: the
+    /// written ones drained, the part's active ones by a test of each, then
+    /// sorted, each once (`heap_buffer_pass` with `sweep_spans`).
+    fn selection_by_slot(changed: &Slots, active: &Slots, part: u32, parts: u32) -> Vec<u32> {
+        let written = changed.take();
+        let mut slots = Vec::new();
+        for (n, bits) in active.0.iter().enumerate() {
+            let mut bits = bits.load(std::sync::atomic::Ordering::Acquire);
+            while bits != 0 {
+                let slot = n as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                if slot % parts == part {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots.extend(written);
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    /// Over a heap's worth of slots, pass after pass: the mask picks what the
+    /// test of each slot picked (written slots that hold no buffer any more
+    /// included, active written ones once).
+    #[test]
+    fn selection_by_mask_is_the_selection_by_slot() {
+        const SLOTS: u32 = 72_000;
+        let active = Slots::new(SLOTS as usize);
+        let (changed, changed_before) = (Slots::new(SLOTS as usize), Slots::new(SLOTS as usize));
+        (0..SLOTS).filter(|slot| slot % 7 != 3).for_each(|slot| active.put(slot));
+        for pass in 0..32u32 {
+            for n in 0..600u32 {
+                let slot = (n * 7919 + pass * 131) % SLOTS;
+                changed.put(slot);
+                changed_before.put(slot);
+            }
+            let part = pass % 16;
+            let by_mask = changed.take_with(&active, Slots::part_mask(part, 16));
+            assert_eq!(by_mask, selection_by_slot(&changed_before, &active, part, 16), "pass {pass}");
+        }
+    }
+
+    /// The time of a spread pass's selection, by a test of each slot (as
+    /// before) and by mask, 72,000 active slots and 600 written a pass. Run
+    /// with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn selection_of_a_pass() {
+        const SLOTS: u32 = 72_000;
+        let active = Slots::new(SLOTS as usize);
+        (0..SLOTS).for_each(|slot| active.put(slot));
+        let changed = Slots::new(SLOTS as usize);
+        let write = |pass: u32| (0..600u32).for_each(|n| changed.put((n * 7919 + pass * 131) % SLOTS));
+        let mut ms = [f64::MAX; 2];
+        for pass in 0..64u32 {
+            let part = pass % 16;
+            write(pass);
+            let t = std::time::Instant::now();
+            let by_slot = selection_by_slot(&changed, &active, part, 16);
+            ms[0] = ms[0].min(t.elapsed().as_secs_f64() * 1e3);
+            write(pass);
+            let t = std::time::Instant::now();
+            let by_mask = changed.take_with(&active, Slots::part_mask(part, 16));
+            ms[1] = ms[1].min(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(by_slot, by_mask);
+        }
+        println!("a pass's slots: {:.3} ms by a test of each slot, {:.3} ms by mask", ms[0], ms[1]);
     }
 
     /// A slot a draw read through a table leaves the queue; the title's

@@ -3809,7 +3809,15 @@ fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
     // `LEONIDA_AB=<s>,LEONIDA_PLACED_TITLE` turns it on and off by turns in one run.
     #[cfg(feature = "diagnostics")]
     let on = crate::ab::pick("LEONIDA_PLACED_TITLE").unwrap_or(on);
-    on && len <= SMALL && (!declared && crate::toggled!("LEONIDA_PLACED_UNDECLARED") || !landed_lately(dst, len))
+    if !on || len > SMALL {
+        return false;
+    }
+    if declared {
+        // A write beside the destination in the same page does not count.
+        !crate::watch::landed_lately_exact(dst, len)
+    } else {
+        crate::toggled!("LEONIDA_PLACED_UNDECLARED") || !landed_lately(dst, len)
+    }
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -8565,6 +8573,23 @@ impl HostList {
         }
     }
 
+    /// [`crate::shadow::Shadow::refresh`] of each of `refreshes` (copy, title
+    /// address, end) under one lock, the copies moved in, not cloned: the
+    /// heap's buffer pass gives some 4,200 a frame (Kachow, 30/11).
+    pub(crate) fn defer_refreshes(&self, refreshes: Vec<crate::host::aside::Refresh>) {
+        let mut deferred = self.deferred();
+        deferred.refreshed.reserve(refreshes.len());
+        deferred.copies.reserve(refreshes.len());
+        for (shadow, from, to) in refreshes {
+            // (As `Shadow::refresh` cuts it.)
+            let len = (to - from).min(shadow.left(from)) as usize;
+            let key = (std::sync::Arc::as_ptr(&shadow) as usize, from as usize, len);
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Refresh(shadow, from as usize, len));
+            }
+        }
+    }
+
     /// Shaders recorded in this list may write `[address, address + len)` of title memory
     /// through a buffer view (`crate::shadow::Shadow::gpu_writes` says so of every view a
     /// storing shader is bound for unordered access, before it decides what is copied back):
@@ -9903,9 +9928,8 @@ struct Batch {
 /// Whether a submission's [`Batch`] is kept, emptied with its room, for the
 /// thread's next submission, and one walk over the steps finds the spans of
 /// the copies refreshed for the write-watch asking, the stale check behind
-/// flights and [`Batch::refresh_front`] (`LEONIDA_BATCH_KEPT=1`; off by
-/// default; `LEONIDA_AB=<s>,LEONIDA_BATCH_KEPT` turns it on and off while the
-/// title runs, a submission at a time).
+/// flights and [`Batch::refresh_front`]. On by default, with `LEONIDA_BATCH_KEPT=0`
+/// to disable it. `LEONIDA_AB=<s>,LEONIDA_BATCH_KEPT` can switch it per submission.
 ///
 /// Ported from trustno1-coder/VIctory-NVIDIA 19720fe (readmet3xt-lab, the
 /// foxhound base; GPL-3.0, as this). Every submission (28 a frame there) made
@@ -9918,17 +9942,7 @@ struct Batch {
 /// Behaviour-neutral: the same ranges are asked about (in another order, which
 /// the asking never kept), the same spans looked at, the same refreshes made.
 fn batch_kept() -> bool {
-    const SWITCH: &str = "LEONIDA_BATCH_KEPT";
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        #[cfg(feature = "diagnostics")]
-        if crate::ab::bit(SWITCH).is_some() {
-            return true;
-        }
-        crate::switch::on(SWITCH)
-    });
-    // (On unless `0` once asked for; `LEONIDA_AB` decides it when it names it.)
-    asked && crate::toggled!("LEONIDA_BATCH_KEPT")
+    crate::toggled!("LEONIDA_BATCH_KEPT")
 }
 
 thread_local! {
@@ -10550,10 +10564,10 @@ impl Batch {
             return;
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        self.touches.clear();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                touches.push(Touch::Part);
+                self.touches.push(Touch::Part);
             }
             let mut last = 0;
             for step in &list.deferred().copies {
@@ -10564,9 +10578,9 @@ impl Batch {
                             copies.entry(key).or_insert_with(|| shadow.clone());
                             last = key;
                         }
-                        touches.push(Touch::Refresh(key, *at, *at + *len));
+                        self.touches.push(Touch::Refresh(key, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
@@ -10577,7 +10591,7 @@ impl Batch {
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = front_spans(touches.into_iter())
+        let spans: Vec<_> = front_spans(self.touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
@@ -10657,10 +10671,10 @@ impl Batch {
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        self.touches.clear();
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
-                touches.push(match step {
+                self.touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
@@ -10673,7 +10687,7 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let due: Vec<_> = written_spans(self.touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
@@ -11587,6 +11601,9 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        // Their phases ([`crate::draw::HEAP_PHASES`]), per frame.
+        let heap_phases: [f64; 9] =
+            std::array::from_fn(|i| crate::draw::HEAP_PHASES[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -11724,6 +11741,18 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            if picked > 0.0 {
+                let ms = |i: usize| heap_phases[i] / 1e6;
+                let phases: Vec<String> =
+                    crate::draw::HEAP_PHASE_NAMES.iter().enumerate().map(|(i, name)| format!("{:.2} {name}", ms(i))).collect();
+                tracing::info!(
+                    "heap buffers pass per frame, ms: {}, {:.2} else; {:.0} slots looked at, {:.0} spans",
+                    phases.join(", "),
+                    picked_ms - (0..7).map(ms).sum::<f64>(),
+                    heap_phases[7],
+                    heap_phases[8]
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
