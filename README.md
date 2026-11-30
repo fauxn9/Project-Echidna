@@ -42,13 +42,17 @@ Series S profile, without ever trading RAM for frame rate.
 | Busy scenes | 14-19 fps |
 | Fast profile at the standard test save (13 runs) | 12-16 fps, median frame about 66 ms (about 15 fps) |
 | Dips at loading transitions | 4-10 fps: the game commits more memory than the PC has, and Windows pages to the SSD |
-| What limits the frame | the CPU-side submission chain, **not** the graphics card |
+| What limits the frame | the graphics card itself: its own timestamps add up to about 70 ms of work per frame |
 | A steady 30 fps | not yet: see the [roadmap](#roadmap-what-comes-next) |
 
-The RTX 2060 is **not** saturated. During play it uses about 62% of its shader units, 9% of its memory bandwidth
-and 83 W of its 160 W. Turning off shadows, volumetrics, particles, decals, distant objects and vegetation changes
-nothing measurable (64.6-64.9 ms per frame against 65.6-65.8 ms). What limits the frame is the way the runtime
-prepares work for the card, submits it, and waits for it. The breakdown is under
+The RTX 2060 **is** the limit, even though it does not look busy. `nvidia-smi` shows about 62% of its shader units,
+9% of its memory bandwidth and 83 W of its 160 W in use. Turning off shadows, volumetrics, particles, decals,
+distant objects and vegetation changes nothing measurable (64.6-64.9 ms per frame against 65.6-65.8 ms).
+
+Yet the card's own timestamps around every submission add up to **69.7 ms of GPU work per frame** (median of 81
+seconds of play; 36.5 ms for the best tenth, 84.3 ms for the worst). Only one second in 81 stays under the 33.3 ms
+that 30 fps needs. The leading hypothesis, not measured yet: about 7.2 GB of resources sit in system RAM, and the
+card stalls reading them across PCIe 3.0, which `nvidia-smi` does not count as work. The breakdown is under
 [Where a frame goes](#where-a-frame-goes).
 
 Two identical runs can differ by 2 to 4 fps, so every number above comes from several runs or from the per-phase
@@ -240,7 +244,7 @@ One script per console profile and render height, all taking the same switches a
 
 | Script | Console | World drawn at | Notes |
 |---|---|---|---|
-| `play-S-480p.ps1` / `play-S-540p.ps1` | Series S | 853x480 / 960x540 | faster and softer; the frame rate stops rising once the CPU is the limit |
+| `play-S-480p.ps1` / `play-S-540p.ps1` | Series S | 853x480 / 960x540 | softer; on the target PC with DLSS, 540p stops at start (the title's upscaler requires 720p on Series S) |
 | `play-S-720p.ps1` | Series S | 1280x720 | **used on the target PC**, with DLSS to 1080p |
 | `play-S-1080p.ps1` | Series S | 1920x1080 | stops at a breakpoint at start (reported upstream, also on 12 GB cards) |
 | `play-X-*.ps1` | Series X | 480p to 2160p | much slower at the same height: the title uses the bigger console's detail, effects and memory budgets (about 13.5 GB of game memory: not advised with 16 GB of RAM) |
@@ -319,8 +323,9 @@ a PC, the RTX 2060 has its own 6 GB. For each of about **40 submissions per fram
 4. **Copy results back** that the game may read (the relay).
 
 These steps run one after the other: the card waits for the CPU to prepare, then the CPU waits for the card. That
-is why the card sits half idle while a frame takes about 66 ms. The [roadmap](#roadmap-what-comes-next) is about
-turning this into a continuous flow.
+costs time on the CPU side. The bigger cost turned out to be on the card itself: about 70 ms of GPU work per frame,
+probably spent reading resources that sit in system RAM across PCIe 3.0. The
+[roadmap](#roadmap-what-comes-next) starts there.
 
 ---
 
@@ -339,7 +344,9 @@ turning this into a continuous flow.
 | ... of which the heap pass | 9-14 ms (buffers about 5.5, textures 1.4-7.5) | "heap buffers pass" line |
 | ... of which waiting at present | about 8 ms | stack samples: `WaitForSingleObject` 11-13% |
 | Card "busy" (something queued) | 77-89%, about 50-55 ms per frame | "card's clock" line |
-| Card really working | SM 62%, memory 9%, 83 W of 160, 2,040 MHz | `nvidia-smi dmon` |
+| Card's own work per frame (1 Dec 2026, diagnostics build) | median **69.7 ms**, 36.5 ms best tenth, 84.3 ms worst tenth; about 21 submissions | GPU timestamps around each submission (`LEONIDA_CARD_SPANS=1`) |
+| Card load as `nvidia-smi` sees it | SM 62%, memory 9%, 83 W of 160, 2,040 MHz: misleading, see above | `nvidia-smi dmon` |
+| System RAM used by the card (1 Dec 2026) | 7.2 GB in use of a 7.5 GB shared budget | diagnostics run |
 | Relay (results coming back) | waits for the card 35-41 ms per frame | "relay" line |
 | Game thread | about 50% of its time in a `Sleep(1)` loop: it waits for the frame | stack samples |
 | RAM | 17.4-17.8 GiB committed on a 16 GB PC | memory log |
@@ -355,23 +362,32 @@ turning this into a continuous flow.
 - [x] **Measured where a frame goes** (above), and ranked every known lever by gain, RAM cost, risk and effort.
 - [x] **Reviewed the forks** [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) and
       [OBERON-gg/miranda](https://github.com/OBERON-gg/miranda) for what this fork does not have yet.
+- [x] **Phase 0: measured the card's own work** (1 Dec 2026) with GPU timestamps around every submission, after a
+      full pipeline `warm`: about 70 ms per frame. The card is the limit, not the CPU, so the submission-chain
+      rework is on hold.
 
-### Now: phase 0, measuring what the card can do
+### Now: finding where the card's 70 ms go
 
-The rework below takes weeks and its gain is uncertain. Before starting it, a diagnostics build with
-`LEONIDA_CARD_SPANS=1` measures how long the card **really** works on each submission and each frame. The run comes
-after a full pipeline `warm` for that build. The result decides what follows:
+Phase 0 changed the plan. Two measurements come before any new code:
 
-- **If the card, fed continuously, can finish a frame in under 33.3 ms,** a steady 30 fps is reachable, and the
-  rework below is worth it.
-- **If not,** 30 fps needs less GPU work: a lower internal resolution with DLSS Super Resolution, or lighter
-  settings.
+1. **Split the card's time by kind of work**: the title's own command lists, our hashing and compare passes on
+   buffer copies (about 480 per frame), and uploads. This needs timestamps per kind of list.
+2. **Find which resources the card reads from system RAM**: CPU-visible heaps, host copies, write-combined memory.
+   The most-read ones can then move into VRAM, where about 1 GB of the 5.1 GB budget is free, without taking RAM
+   from the PC.
 
-### Next: reworking the submission chain
+What does not help for now:
 
-The only path to a steady 30 fps is to replace "prepare, submit, wait", repeated about 40 times per frame, with a
-continuous flow. Each step lands behind its own `LEONIDA_*` switch, is tested alone, and is measured in-game before
-the next one:
+- **A lower internal resolution**: 540p stops at start on the Series S profile, whose upscaler requires 720p, and
+  cutting effects already changed nothing.
+- **DLSS Super Resolution**: it only helps a card limited by pixels, which this one is not.
+
+### On hold: reworking the submission chain
+
+Phase 0 showed the rework alone cannot reach 30 fps: even fed without a single gap, the card would stay near 70 ms
+per frame. Removing the gaps between submissions would at best bring a frame of the `play` build from about 66 ms
+to 55-70 ms. The steps stay planned for when the card's own work is under 33 ms. Each one lands behind its own
+`LEONIDA_*` switch, is tested alone, and is measured in-game before the next one:
 
 1. **Overlap preparation and GPU work.** Prepare submission N+1 while N runs, and ask the write watch alongside the
    first steps. The starting points are `SUBMIT_SPLIT`, `ASK_FIRST` and `OFF_LINE` from foxhound and VIctory-NVIDIA:
@@ -402,7 +418,7 @@ the next one:
   +1 GB of RAM).
 - **Spinning waits** (`WAIT_SPIN`): they keep one of the eight cores busy.
 - **DLSS frame generation**: RTX 20 cards do not have it.
-- **Cutting more effects**: measured, it gains nothing, since the card is not the limit.
+- **Cutting more effects**: measured, it gains nothing.
 
 ### What to expect
 
@@ -410,7 +426,7 @@ the next one:
 |---|---|
 | Today | about 15 fps in busy scenes, 24-26 fps in calm ones |
 | After the smaller items | about 18-22 fps on average (low confidence) |
-| After the submission-chain rework | a steady 30 fps, **if** phase 0 shows the card can do it |
+| A steady 30 fps | only once the card's own work per frame drops below 33 ms; where its 70 ms go is being measured |
 
 ---
 
