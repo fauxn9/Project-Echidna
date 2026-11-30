@@ -4064,6 +4064,25 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     Some(WHY_READ)
 }
 
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view
+/// memory, which they guard ([`crate::shadow::Shadow::guarded_copy`]): what
+/// [`crate::watch::guard_ahead`] guards in one go. (Ported from
+/// readmet3xt-lab/foxhound dd8c48a, GPL-3.0.)
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+                && out.last() != Some(&(*at, *at + *len))
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -5007,6 +5026,17 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::draw::batch_why_line(frames);
     crate::watch::port_guard_line(frames);
+    if crate::watch::guard_batch() {
+        let n = crate::watch::guard_ahead_counts(frames);
+        tracing::info!(
+            "view memory guarded ahead by the submitting thread per frame (LEONIDA_GUARD_BATCH=0 turns it off): {:.1} batches, \
+             {:.1} ranges, {:.1} blocks found written, {:.2} ms",
+            n[0],
+            n[1],
+            n[2],
+            n[3] / 1e6,
+        );
+    }
     #[cfg(feature = "diagnostics")]
     crate::watch::fault_asks_line(frames);
     #[cfg(feature = "diagnostics")]
@@ -7079,6 +7109,13 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&ranges);
+            // The view memory its lists refresh, guarded in one go
+            // (`crate::watch::guard_ahead`, `LEONIDA_GUARD_BATCH`): the
+            // refreshes then find it published.
+            if crate::watch::guard_batch() && crate::watch::light() {
+                stage.next("submit: guarding view memory ahead");
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");

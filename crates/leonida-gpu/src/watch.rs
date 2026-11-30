@@ -2940,9 +2940,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards" (run 58).
     // `LEONIDA_GUARD_ASK=1` asks every time, as before.
-    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| std::env::var_os("LEONIDA_GUARD_ASK").is_some_and(|v| v == "1"))
+    let known = !guard_ask()
         && (PROTECTED.any(first, first + 1) || {
             // (Renderer port #6: shared, a look only.)
             let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
@@ -3057,6 +3056,131 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
+}
+
+/// `LEONIDA_GUARD_ASK=1`: [`guard`] asks Windows whether a range is a view
+/// every time, as before (and [`guard_ahead`] leaves everything to the
+/// refreshes).
+fn guard_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| std::env::var_os("LEONIDA_GUARD_ASK").is_some_and(|v| v == "1"))
+}
+
+/// Whether a submission guards the view memory its lists refresh in one go,
+/// on its own thread, after its one asking ([`guard_ahead`]). On by default;
+/// `LEONIDA_GUARD_BATCH=0`: each refresh guards its own range, as before.
+pub(crate) fn guard_batch() -> bool {
+    #[cfg(test)]
+    if GUARD_BATCH_OFF_IN_TEST.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_GUARD_BATCH").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_batch`] off on this test thread.
+    static GUARD_BATCH_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the last frame line: [`guard_ahead`]'s batches, the ranges they
+/// guarded, the blocks found written, and nanoseconds spent.
+static GUARD_AHEAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// For the ranges `(start, end)` a submission refreshes of copies of view
+/// memory: what [`writes`] would guard range by range ([`guard`]) is guarded
+/// here, all of it on this thread, its written pages noted in the journal
+/// and its blocks published ([`publish`]), as each [`writes`] of it would
+/// do. The refreshes then find those ranges published ([`published`]) and
+/// read the journal without asking; a block written after this (a fault, a
+/// write of ours, a remap) is not published, and its range is guarded by its
+/// own [`writes`] as before.
+///
+/// Ported from readmet3xt-lab/foxhound dd8c48a (`VICTORY_GUARD_BATCH`, after
+/// trustno1-coder/VIctory-NVIDIA a6567e07; GPL-3.0, as this). There the
+/// world's refreshes guarded some 156 view ranges a frame on the submitting
+/// thread and the threads beside it, the threads mostly waiting for each
+/// other: 20 ms of guarding and 5 of publishing a frame, all threads summed,
+/// down to 7 and 1 (Ryzen 5 5600X, RTX 4070, Series S). Fitted here: each
+/// range goes through [`guard`] as it is (renderer port #6's shared lock
+/// included), the ranges held together ([`AskingMany`]) until noted and
+/// published, as [`writes`] holds its one; the notes go the way of renderer
+/// port #7 when it is on.
+///
+/// Nothing is seen later than before: each range is guarded as [`guard`]
+/// guards it, with the range held until its pages are noted and published.
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    if !guard_batch() || !light() || guard_ask() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    {
+        // What the kernel answered stands in the journal.
+        let j = journal();
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    install();
+    if port_guard() {
+        // View memory known as such (renderer port #6's [`VIEWS`], or the
+        // guards' own notes); the rest is left to `writes`, which learns it.
+        // (Not the guards' notes alone, as in foxhound: here a block the
+        // title wrote is out of them, and those are the ranges to guard.)
+        let g = guards_timed_shared();
+        pieces.retain(|&(first, _)| {
+            VIEWS.any(first, first + 1) || PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first)
+        });
+    }
+    // (Without port #6, [`guard`] tells view memory as `writes` would have
+    // had it tell: its copies say they guard it, `Shadow::guarded_copy`.)
+    if pieces.len() < 2 {
+        return;
+    }
+    let count = pieces.len() as u64;
+    // Held together (joined where they meet), until noted and published.
+    let held = AskingMany::hold(pieces);
+    let mut written = Vec::new();
+    for &(first, last) in &held.0 {
+        if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            written.extend(pages);
+        }
+    }
+    let found = written.len() as u64;
+    if !written.is_empty() {
+        let pages: Vec<(usize, u16)> = written.iter().map(|&page| (page, WHOLE)).collect();
+        if port_journal() {
+            note_shared(&pages);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in &pages {
+                j.notes.note(page, parts, now);
+            }
+        }
+        publish(&written);
+    }
+    drop(held);
+    use std::sync::atomic::Ordering::Relaxed;
+    GUARD_AHEAD[0].fetch_add(1, Relaxed);
+    GUARD_AHEAD[1].fetch_add(count, Relaxed);
+    GUARD_AHEAD[2].fetch_add(found, Relaxed);
+    GUARD_AHEAD[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// [`guard_ahead`]'s counts since the last frame line, per frame: batches,
+/// ranges, blocks found written, nanoseconds. (Logged by `crate::host`,
+/// whose lines `jouer.ps1`'s log filter keeps; this module's info lines it
+/// leaves out.)
+pub(crate) fn guard_ahead_counts(frames: f64) -> [f64; 4] {
+    std::array::from_fn(|i| GUARD_AHEAD[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
 }
 
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
@@ -6201,6 +6325,28 @@ mod many_askers_tests {
         writes_to_views_are_not_lost::<1>(0, 0);
     }
 
+    /// The same with batched guards ([`super::guard_ahead`],
+    /// `LEONIDA_GUARD_BATCH`) before half the askings: one view and three,
+    /// resting and not. (A batch that guards without noting its written
+    /// pages in the journal fails this within a few rounds.) From
+    /// readmet3xt-lab/foxhound dd8c48a.
+    #[test]
+    #[ignore = "beside the crate's other tests, one of those fails in about one run in ten with this one in (more views that come and go, as for the port 6 ones; 0 in 20 on its own); run by name: cargo test -p leonida-gpu --lib batched_guards -- --ignored"]
+    fn no_write_to_views_is_lost_with_batched_guards() {
+        writes_to_views_are_not_lost_with::<1>(0, 0, true);
+        writes_to_views_are_not_lost_with::<3>(0, 0, true);
+        writes_to_views_are_not_lost_with::<1>(50, 0, true);
+    }
+
+    /// The same with renderer port #6 on (as `jouer.ps1` plays): the batch's
+    /// guards go through [`super::guard_shared`].
+    #[test]
+    #[ignore = "as the port 6 ones; run by name: cargo test -p leonida-gpu --lib batched_guards -- --ignored"]
+    fn no_write_to_views_is_lost_with_batched_guards_and_port_6() {
+        writes_to_views_are_not_lost_with::<1>(0, 1, true);
+        writes_to_views_are_not_lost_with::<3>(0, 1, true);
+    }
+
     /// The same with renderer port #6 ([`super::port_guard`]): faults and
     /// refreshes beside one another under the shared lock, each block's state
     /// changed by the holder of its claim.
@@ -6248,6 +6394,14 @@ mod many_askers_tests {
     /// `port`: 0, renderer port #6 off; 1, on in all threads; 2, on in every
     /// other thread.
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, port: u8) {
+        writes_to_views_are_not_lost_with::<VIEWS>(rest, port, false);
+    }
+
+    /// [`writes_to_views_are_not_lost`], and with `batched` half the askings
+    /// after a write are preceded by a batch of guards
+    /// ([`super::guard_ahead`]) of the range asked about and another; with
+    /// it off, [`super::guard_batch`] is off on every thread.
+    fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, port: u8, batched: bool) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -6274,6 +6428,7 @@ mod many_askers_tests {
         let by_bits = std::sync::atomic::AtomicUsize::new(0);
         let port6 = |what: usize| super::PORT6[what].load(std::sync::atomic::Ordering::Relaxed);
         let port6_before = [super::P6_FAULTS, super::P6_GUARDS].map(port6);
+        let batches_before = super::GUARD_AHEAD[1].load(std::sync::atomic::Ordering::Relaxed);
         let past = std::sync::atomic::AtomicUsize::new(0);
         let title_beside = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
@@ -6313,6 +6468,7 @@ mod many_askers_tests {
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1 || port == 2 && t % 2 == 1);
                     super::HOT_IN_TEST.set(if rest.is_zero() { 0 } else { 20 });
+                    super::GUARD_BATCH_OFF_IN_TEST.set(!batched);
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
@@ -6377,6 +6533,23 @@ mod many_askers_tests {
                             }
                             continue;
                         }
+                        if batched && next(2) == 0 {
+                            // As a submission's one asking would: the range
+                            // asked about, and another (of another view, or
+                            // other pages of this one).
+                            let other = if VIEWS > 1 {
+                                let o = all[(asked + 1) % VIEWS];
+                                (o + from * PAGE, o + to * PAGE)
+                            } else {
+                                let o = (page + PAGES / 2) % PAGES;
+                                (at + o * PAGE, at + (o + 1) * PAGE)
+                            };
+                            // (Written too, so that it is not published and
+                            // the batch has two ranges to guard.)
+                            // SAFETY: as above.
+                            unsafe { ((other.0 + t * 8) as *mut u64).write_volatile(4) };
+                            super::guard_ahead(&[(at + from * PAGE, at + to * PAGE), other]);
+                        }
                         let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
                         let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);
                         assert!(
@@ -6399,6 +6572,10 @@ mod many_askers_tests {
             assert!(after[0] > port6_before[0] && after[1] > port6_before[1], "port 6: no fault or guard under the shared lock");
         }
         assert!(past.into_inner() > 0, "nothing was put past the guards");
+        if batched {
+            let guarded = super::GUARD_AHEAD[1].load(std::sync::atomic::Ordering::Relaxed) - batches_before;
+            assert!(guarded > 0, "no batch guarded anything");
+        }
         assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
