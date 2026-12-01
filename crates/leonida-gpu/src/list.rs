@@ -1936,6 +1936,10 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if left_out_by_kind(this, false) {
+        return;
+    }
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
@@ -2308,6 +2312,10 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
+        #[cfg(feature = "diagnostics")]
+        if super::left_out_by_kind(this, false) {
+            return;
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2425,6 +2433,11 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        // Kachow: a measurement (`LEONIDA_SKIP_LIST_KIND=compute`), the compute queue's work left out.
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH && left_out_by_kind(this, true) {
+            return;
+        }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
@@ -2463,6 +2476,51 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Kachow (diagnostics, after the old base's `VICTORY_SKIP_LIST_KIND`): since the last frame-rate line,
+/// dispatches and indirect dispatches recorded into lists the title made for its direct queues, then into
+/// lists made for its compute queue (`List::kind` 2): how much of its work the title gives the queue the
+/// console runs beside the rest, and the host after it on its one queue.
+#[cfg(all(windows, feature = "diagnostics"))]
+static WORK_BY_KIND: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts a dispatch (`indirect`: an indirect one) of list `this` by its kind; whether it is left out: a
+/// measurement only (`LEONIDA_SKIP_LIST_KIND=compute`), the compute queue's dispatches taken away to see
+/// what they cost the card. The picture is wrong.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn left_out_by_kind(this: This, indirect: bool) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: one of our lists.
+    let compute = unsafe { (*this.cast::<List>()).kind } == 2;
+    WORK_BY_KIND[usize::from(compute) * 2 + usize::from(indirect)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    compute
+        && *SKIP.get_or_init(|| {
+            let on = std::env::var("LEONIDA_SKIP_LIST_KIND").is_ok_and(|v| v.trim() == "compute");
+            if on {
+                tracing::warn!("the compute queue's dispatches are left out (LEONIDA_SKIP_LIST_KIND=compute): a measurement, the picture is wrong");
+            }
+            on
+        })
+}
+
+/// For the frame-rate line.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn work_by_kind_line(frames: f64) {
+    let [dd, di, cd, ci] = [0, 1, 2, 3].map(|i| WORK_BY_KIND[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if dd + di + cd + ci > 0.0 {
+        tracing::info!(
+            target: "leonida_gpu::host",
+            "work per frame by the queue its list was made for: direct {dd:.0} dispatches and {di:.0} indirect dispatches; \
+             compute {cd:.0} dispatches and {ci:.0} indirect dispatches (LEONIDA_SKIP_LIST_KIND=compute leaves those out, a \
+             measurement)"
+        );
+    }
+    thin::compute_kinds_line(frames);
+}
+
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

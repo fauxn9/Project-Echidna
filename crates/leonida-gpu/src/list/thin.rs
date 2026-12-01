@@ -185,6 +185,10 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Kachow (diagnostics): of a recording for the compute queue, whether a call so far is one only a
+    /// graphics list of the host takes ([`graphics_op`]), and its dispatches so far.
+    #[cfg(feature = "diagnostics")]
+    seen: Mutex<(bool, u64)>,
 }
 
 #[derive(Default)]
@@ -208,6 +212,8 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            seen: Mutex::new((false, 0)),
         }
     }
 
@@ -246,6 +252,19 @@ impl Recording {
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            // Kachow (diagnostics): what of the compute queue's recordings a compute list of the host could hold.
+            #[cfg(feature = "diagnostics")]
+            if self.kind == 2 {
+                let (graphics, dispatches) = scan(&chunk);
+                let mut seen = held(&self.seen);
+                seen.0 |= graphics;
+                seen.1 += dispatches;
+                if closed {
+                    let at = if seen.0 { 2 } else { 0 };
+                    KIND_STATS[at].fetch_add(1, Relaxed);
+                    KIND_STATS[at + 1].fetch_add(seen.1, Relaxed);
+                }
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -341,6 +360,74 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.recording.clone()
         })
         .collect()
+}
+
+/// Kachow (diagnostics): since the last frame-rate line, the recordings of the compute queue's lists with no
+/// call that only a graphics list takes and their dispatches, then those with one and theirs.
+#[cfg(feature = "diagnostics")]
+static KIND_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Kachow: whether a written-down call goes only into a list of the host's graphics kind (a draw or mesh
+/// dispatch, render targets and their clears, the input assembler, the rasterizer and output merger, graphics
+/// root arguments, an indirect execution that draws): a list with one cannot run on a compute queue.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn graphics_op(op: u64, w: &[u64]) -> bool {
+    if op == Plain::EXECUTE_INDIRECT as u64 {
+        const DISPATCH: u32 = 2;
+        const DISPATCH_SINGLE: u32 = 105;
+        let signature = w.first().copied().unwrap_or(0) as This;
+        return !crate::signature::layout(signature)
+            .is_some_and(|(_, args)| matches!(args, [[kind, ..]] if *kind == DISPATCH || *kind == DISPATCH_SINGLE));
+    }
+    matches!(
+        op,
+        VIEWPORTS | SCISSORS | BLEND_FACTOR | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | TARGETS | CLEAR_RTV | CLEAR_DSV | UPSCALE
+    ) || op == Plain::TOPOLOGY as u64
+        || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64
+        || op == Plain::GRAPHICS_TABLE as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+        || op == Plain::RESOLVE as u64
+        || op == Plain::SAMPLE_MASK as u64
+}
+
+/// Kachow: whether `stream` (whole calls) has a call only a graphics list takes, and its dispatches.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn scan(stream: &[u64]) -> (bool, u64) {
+    let (mut i, mut graphics, mut dispatches) = (0, false, 0);
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let w = &stream[(i + 1).min(stream.len())..(i + 1 + len).min(stream.len())];
+        i += 1 + len;
+        if op == UPLOAD {
+            continue;
+        }
+        graphics |= graphics_op(op, w);
+        dispatches += u64::from(
+            op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 || op == Plain::EXECUTE_INDIRECT as u64,
+        );
+    }
+    (graphics, dispatches)
+}
+
+/// For the frame-rate line (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn compute_kinds_line(frames: f64) {
+    if !wanted() || !on() {
+        return;
+    }
+    let [free, free_dispatches, graphics, graphics_dispatches] =
+        [0, 1, 2, 3].map(|i| KIND_STATS[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        target: "leonida_gpu::host",
+        "recordings of the compute queue's lists per frame: {free:.1} without a graphics call ({free_dispatches:.0} \
+         dispatches and indirect executions), {graphics:.1} with one ({graphics_dispatches:.0})"
+    );
 }
 
 /// For the frame-rate line.
