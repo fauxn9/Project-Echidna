@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.jpg" alt="Project Echidna" width="320">
+</p>
+
 # Project Echidna
 
 **A performance-focused fork of the Leonida Direct3D 12 runtime** (the VIctory lineage). It runs the Xbox Series
@@ -524,5 +528,5 @@ This is a tree of other people's work with more on top. Commits taken from elsew
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). The one file that is not covered is named in
-[docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). The files it does not cover, a format table and the banner
+image, are named in [docs/asset-policy.md](docs/asset-policy.md).
