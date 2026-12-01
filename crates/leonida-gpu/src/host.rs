@@ -100,7 +100,21 @@ impl ComputeSide {
 /// Kachow, chantier A: since the last frame-rate line, stretches of lists sent to the compute queue, those of
 /// them that waited on the card for the direct queue's work, waits of the direct queue for them, and the title's
 /// fence waits met on the card instead of by the CPU (`crate::queue`).
-pub(crate) static COMPUTE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Then: preludes of lists of the compute type recorded for the compute queue, and those recorded for the direct
+/// queue (a state a compute queue refuses, a twin, a depth texture; [`HostList::prelude`]).
+pub(crate) static COMPUTE_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Whether a compute queue takes `barrier`: one that is not a transition, or a transition between states a
+/// compute queue takes ([`for_compute`]).
+fn compute_takes(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
+    if barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+        return true;
+    }
+    // SAFETY: a transition barrier's union member.
+    let t = unsafe { &barrier.Anonymous.Transition };
+    let (before, after) = (t.StateBefore.0 as u32, t.StateAfter.0 as u32);
+    for_compute(before) == before && for_compute(after) == after
+}
 
 #[cfg(test)]
 mod compute_tests {
@@ -134,13 +148,15 @@ fn compute_line(frames: f64) {
     if !compute_queue() {
         return;
     }
-    let [sent, tied, behind, met] = [0, 1, 2, 3].map(|i| COMPUTE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [sent, tied, behind, met, own, direct] =
+        [0, 1, 2, 3, 4, 5].map(|i| COMPUTE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let [made, again] =
         [0, 1].map(|i| crate::list::thin::COMPUTE_RECORDINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "compute queue of the host per frame (LEONIDA_COMPUTE_QUEUE): {sent:.1} flights, {tied:.1} of them waited on the \
          card for the direct queue, {behind:.1} direct flights waited for it; {met:.1} waits of the title met on the card; \
-         {made:.1} recordings translated for it, {again:.2} of them again into a direct list"
+         {made:.1} recordings translated for it, {again:.2} of them again into a direct list; their preludes: {own:.1} on \
+         the compute queue, {direct:.1} on the direct queue"
     );
 }
 
@@ -1627,6 +1643,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<ListPrelude>>,
+    /// Kachow, chantier A: of a list of the compute type, its prelude of the compute type, for the compute queue,
+    /// when that queue takes all the prelude does ([`HostList::prelude`]); else `prelude`, on the direct queue.
+    prelude_compute: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -2694,7 +2713,7 @@ pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 3] = [const { 
 /// new one if it is old enough, and the old one is retired. Whether it was
 /// (the new one needs no reset). To be called only where the allocator's
 /// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, which: usize) -> bool {
+fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, which: usize, compute: bool) -> bool {
     let Some(secs) = allocator_trim() else {
         return false;
     };
@@ -2708,9 +2727,10 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, whi
     let Some(host) = host() else {
         return false;
     };
+    // (Kachow: of the type of the list it serves, `compute`.)
+    let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
     // SAFETY: plain object creation.
-    let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    let fresh: windows::core::Result<ID3D12CommandAllocator> = unsafe { host.device.CreateCommandAllocator(kind) };
     let Ok(fresh) = fresh else {
         return false;
     };
@@ -5816,14 +5836,17 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        self.make_prelude_of(false)
+    }
+
+    /// Kachow: [`Host::make_prelude`], of the compute type if `compute` (chantier A).
+    fn make_prelude_of(&self, compute: bool) -> Option<Prelude> {
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -5879,6 +5902,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                prelude_compute: OnceLock::new(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -8594,7 +8618,7 @@ impl HostList {
             let (allocator, made) = &mut *allocator;
             // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs.)
-            let fresh = allocator_refresh(allocator, made, 0);
+            let fresh = allocator_refresh(allocator, made, 0, self.compute);
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) }
@@ -9006,10 +9030,21 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude))
-            .as_ref()
+        // Kachow, chantier A: a list of the compute type has its prelude on the compute queue when that queue
+        // takes all of it: no twin's copy (a depth texture), no upload into a depth texture, and every state it
+        // moves a texture from or to one a compute queue takes ([`for_compute`]). Else the prelude goes to the
+        // direct queue, which moves the textures out of the states of drawing, and the compute list waits for it
+        // there ([`Host::send_lists`]).
+        let on_compute = self.compute
+            && syncs.is_empty()
+            && uploads.iter().all(|u| u.copy.flags() & 0x2 == 0)
+            && to_copy.iter().chain(&barriers).all(compute_takes);
+        if self.compute {
+            COMPUTE_STATS[if on_compute { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+        }
+        let slot = if on_compute { &self.prelude_compute } else { &self.prelude };
+        let Some((allocator, list)) =
+            slot.get_or_init(|| host().and_then(|h| h.make_prelude_of(on_compute)).map(list_prelude)).as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
@@ -9017,7 +9052,7 @@ impl HostList {
         let (allocator, made) = &mut *allocator;
         // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again.)
-        let fresh = allocator_refresh(allocator, made, 1);
+        let fresh = allocator_refresh(allocator, made, 1, on_compute);
         let allocator = &*allocator;
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live; a fresh allocator is new and empty.
