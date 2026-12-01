@@ -230,7 +230,10 @@ type Create = extern "system" fn(*mut *mut c_void, *mut Header, *const c_void) -
 /// DLL takes as they are, and for what does not read as two sizes.
 fn sizes_to_stand_in(render: [u32; 2], upscale: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
     let size = |s: [u32; 2]| (1..=16384).contains(&s[0]) && (1..=16384).contains(&s[1]);
-    (size(render) && size(upscale) && upscale != SHIPPED.1).then_some(SHIPPED)
+    // Kachow: either size off the shipped pair, not only the upscale size. A Series S render below
+    // 1280x720 (`LEONIDA_RENDER_SCALE=0.5`, jouer.ps1 -Rendu540p) went to the DLL as it was ("maxRenderSize
+    // must be 1280x720 ... received 960x540"), and the title divided by the zero jitter phase count.
+    (size(render) && size(upscale) && (render, upscale) != SHIPPED).then_some(SHIPPED)
 }
 
 /// `ffxCreateContext` while the dispatch is ours ([`dispatch`]: DLSS or the stretch).
@@ -323,7 +326,8 @@ mod tests {
         assert_eq!(offset_of!(CreateUpscale, max_upscale), 28);
         assert_eq!(sizes_to_stand_in([2560, 1440], [3840, 2160]), Some(SHIPPED));
         assert_eq!(sizes_to_stand_in([1280, 720], [1920, 1080]), None);
-        assert_eq!(sizes_to_stand_in([960, 540], [1920, 1080]), None);
+        assert_eq!(sizes_to_stand_in([960, 540], [1920, 1080]), Some(SHIPPED), "a Series S render below 720p");
+        assert_eq!(sizes_to_stand_in([1152, 648], [1920, 1080]), Some(SHIPPED));
         // not sizes: left as it is
         assert_eq!(sizes_to_stand_in([0, 0], [3840, 2160]), None);
         assert_eq!(sizes_to_stand_in([2560, 1440], [0x7fff_0000, 2160]), None);
