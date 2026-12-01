@@ -1132,6 +1132,16 @@ fn create() -> windows::core::Result<Host> {
                     markers = dred_on(),
                     "crash tracing on (device-removed data)"
                 );
+                // Measured on an RTX 2060 (`fuse::bench`, `FUSE_BENCH_DRED=1`): with
+                // the runtime's breadcrumbs every command waits for the one before,
+                // a small dispatch costs 3.5-10 µs of the card's time instead of
+                // 0.2-0.3 µs; `faults` costs nothing measurable.
+                if dred_on() || dred_light() {
+                    tracing::warn!(
+                        "breadcrumbs make every command wait for the one before: the card's times are not those of a \
+                         build without them (LEONIDA_D3D12_DRED=faults to measure)"
+                    );
+                }
             } else {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
@@ -5835,7 +5845,10 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let lists = vec![Some(list.cast()?)];
+                    #[cfg(feature = "diagnostics")]
+                    let lists = self.stamped_alone(lists, spans::Kind::Up);
+                    self.queue.ExecuteCommandLists(&lists);
                     Ok(())
                 })()
             };
@@ -6213,6 +6226,8 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let lists = self.stamped_alone(lists.to_vec(), spans::Kind::Back);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -6534,7 +6549,10 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let lists = vec![Some(list.cast()?)];
+                    #[cfg(feature = "diagnostics")]
+                    let lists = self.stamped_alone(lists, spans::Kind::Back);
+                    self.queue.ExecuteCommandLists(&lists);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -7068,6 +7086,9 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        // What each of `lists` is, for the card's stamps (`spans`).
+        #[cfg(feature = "diagnostics")]
+        let mut kinds: Vec<spans::Kind> = Vec::with_capacity(2 * runs.len() + 3);
         // (`LEONIDA_BATCH_KEPT`: read once, so that the whole submission goes
         // one way while `LEONIDA_AB` flips it.)
         let kept = batch_kept();
@@ -7192,8 +7213,12 @@ impl Host {
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
+                #[cfg(feature = "diagnostics")]
+                kinds.push(spans::Kind::Prelude);
             }
             lists.push(list.list.cast().ok());
+            #[cfg(feature = "diagnostics")]
+            kinds.push(spans::Kind::Title);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -7244,6 +7269,8 @@ impl Host {
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));
+            #[cfg(feature = "diagnostics")]
+            kinds.push(spans::Kind::Compare);
             at
         });
         #[cfg(feature = "diagnostics")]
@@ -7266,6 +7293,8 @@ impl Host {
         let compare_at = if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
+            kinds.insert(0, spans::Kind::Other);
+            kinds.push(spans::Kind::Other);
             firsts.iter_mut().for_each(|first| *first += 1);
             compare_at.map(|at| at + 1)
         } else {
@@ -7273,17 +7302,13 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        // The card's own stamps around this submission and between its lists
+        // (`LEONIDA_CARD_SPANS=1`), sent ahead or waited for alike: the last
+        // goes with the compare.
+        #[cfg(feature = "diagnostics")]
+        let compare_at = self.stamp_between(&mut lists, &kinds, &mut firsts, compare_at);
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            let compare_at = if let Some([front, behind]) = self.span_lists() {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-                compare_at.map(|at| at + 1)
-            } else {
-                compare_at
-            };
             let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.

@@ -65,6 +65,8 @@ mod fg;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod smooth;
 #[cfg(windows)]
+mod fuse;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
