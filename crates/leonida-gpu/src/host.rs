@@ -11773,6 +11773,8 @@ impl Meter {
             }
             // Where the windows outside buffers lie (card or PC memory).
             crate::shadow::window_line();
+            #[cfg(feature = "diagnostics")]
+            crate::draw::indirect_line(frames);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

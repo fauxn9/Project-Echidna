@@ -251,7 +251,11 @@ fn paired_override(container: &[u8], mut shader: HostShader) -> HostShader {
     let Some(dir) = DIR.get_or_init(|| std::env::var_os("LEONIDA_PAIRED_SHADER_DIR").map(PathBuf::from)) else {
         return shader;
     };
-    if shader.stage != HwStage::Cs || leonida_shader::emit::host_settings() != [32, 999_999, 0, 0] {
+    // The host the entries were made for: 32-lane waves, a million views, no raw twins. (Kachow:
+    // not the fourth word, the float forms of `LEONIDA_FAST_FLOAT`, which jouer.ps1 sets: with
+    // it the check left every entry out without a word. They change the code alone, not the
+    // bindings checked below; the folder's maker translates with the run's switches.)
+    if shader.stage != HwStage::Cs || leonida_shader::emit::host_settings()[..3] != [32, 999_999, 0] {
         return shader;
     }
     let digest = blake3::hash(container).to_hex();

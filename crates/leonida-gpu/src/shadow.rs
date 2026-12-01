@@ -372,6 +372,15 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// Kachow: the frames a window was asked for in (one per frame, counted
+    /// when `used` first moves into a new frame): what the card reads of it,
+    /// for [`window_heat_line`].
+    frames_asked: AtomicU64,
+    /// Kachow: the frame the copy was made in (`crate::frame::current`).
+    born: u64,
+    /// Kachow: the frame title memory was last taken into the copy ([`Shadow::take`]: pages the
+    /// title wrote since they were copied, or the first fill).
+    taken: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -643,8 +652,12 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     // (`reservation_limits`: that cap, unless the budgets are kept in full.)
-    let (buffers, windows) =
-        reservation_limits(card_limits().1, explicit_card_buffers_mb().is_some(), window_card_most(), reserve_card_budgets());
+    let (buffers, windows) = reservation_limits(
+        card_limits().1,
+        explicit_card_buffers_mb().is_some(),
+        window_card_most() + hot_most(),
+        reserve_card_budgets(),
+    );
     remaining_card_room(
         buffers,
         CARD_BYTES[0].load(Ordering::Relaxed),
@@ -742,6 +755,9 @@ static CARD_FULL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame line of [`WINDOWS_MADE`] and [`CARD_FULL`]: where what shaders
 /// read of title memory lies. Nothing is said while there is nothing to say.
 pub(crate) fn window_line() {
+    if window_heat_on() {
+        window_heat_line();
+    }
     let n = |i: usize| WINDOWS_MADE[i].load(Ordering::Relaxed);
     let full = [0, 1].map(|i| CARD_FULL[i].load(Ordering::Relaxed));
     if n(0) + n(2) + n(4) + full[0] == 0 {
@@ -767,6 +783,122 @@ pub(crate) fn window_line() {
         window_card_most() >> 20,
         full[0],
         full[1] >> 20
+    );
+}
+
+/// Kachow: whether the frame line says which windows outside buffers the card read since the
+/// last one, and where they lie (`LEONIDA_WINDOW_HEAT=1`; off by default: it walks every window
+/// once a line). What it is for: the windows to put in the card's memory are the ones its shaders
+/// read every frame (the people's bones, vertices and indices, read over the bus by the skinning
+/// and by the people's mesh draws), not the first ones made ([`window_card_most`]).
+pub(crate) fn window_heat_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_WINDOW_HEAT").is_some_and(|v| v == "1"))
+}
+
+/// One window for [`heat_summary`]: where it lies, its bytes, whether shaders read it in the
+/// card's memory, and the frames it was asked for in since the last line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Heat {
+    pub(crate) start: u64,
+    pub(crate) len: u64,
+    pub(crate) card: bool,
+    pub(crate) frames: u64,
+    /// The title did not write it in the span ([`Shadow::take`]).
+    pub(crate) still: bool,
+}
+
+/// What [`heat_summary`] says: per side (0 the card's memory, 1 the PC's), the windows asked
+/// for in the span and their bytes, then those asked for in at least half its frames (hot) and
+/// their bytes; and the hottest of the PC's side, most frames first, then the biggest.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HeatSummary {
+    pub(crate) asked: [(u64, u64); 2],
+    pub(crate) hot: [(u64, u64); 2],
+    /// Of the hot ones, those the title did not write in the span.
+    pub(crate) hot_still: [(u64, u64); 2],
+    pub(crate) hottest_pc: Vec<Heat>,
+}
+
+/// Sums windows' heat over a span of `frames` frames. Pure, for testing.
+pub(crate) fn heat_summary(windows: &[Heat], frames: u64, most: usize) -> HeatSummary {
+    let mut out = HeatSummary { asked: [(0, 0); 2], hot: [(0, 0); 2], hot_still: [(0, 0); 2], hottest_pc: Vec::new() };
+    let half = frames.div_ceil(2).max(1);
+    for w in windows.iter().filter(|w| w.frames > 0) {
+        let side = usize::from(!w.card);
+        out.asked[side].0 += 1;
+        out.asked[side].1 += w.len;
+        if w.frames >= half {
+            out.hot[side].0 += 1;
+            out.hot[side].1 += w.len;
+            if w.still {
+                out.hot_still[side].0 += 1;
+                out.hot_still[side].1 += w.len;
+            }
+            if !w.card {
+                out.hottest_pc.push(*w);
+            }
+        }
+    }
+    out.hottest_pc.sort_by(|a, b| b.frames.cmp(&a.frames).then(b.len.cmp(&a.len)).then(a.start.cmp(&b.start)));
+    out.hottest_pc.truncate(most);
+    out
+}
+
+/// The frame line of [`window_heat_on`].
+fn window_heat_line() {
+    // The count each window had at the last line, by its id, and the frame then.
+    static LAST: Mutex<(u64, BTreeMap<u64, u64>)> = Mutex::new((0, BTreeMap::new()));
+    let frame = crate::frame::current();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let frames = frame.saturating_sub(last.0);
+    let mut counts = BTreeMap::new();
+    let windows: Vec<Heat> = {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        loose
+            .values()
+            .map(|s| {
+                let now = s.frames_asked.load(Ordering::Relaxed);
+                counts.insert(s.id, now);
+                Heat {
+                    start: s.start,
+                    len: s.len,
+                    // Read in the card's memory: a card side, in place on the card, or mapped.
+                    card: s.card.is_some() || s.mapped,
+                    frames: now.saturating_sub(last.1.get(&s.id).copied().unwrap_or(0)),
+                    still: s.taken.load(Ordering::Relaxed) <= last.0,
+                }
+            })
+            .collect()
+    };
+    *last = (frame, counts);
+    drop(last);
+    if frames == 0 {
+        return;
+    }
+    let sum = heat_summary(&windows, frames, 8);
+    let hottest: Vec<String> =
+        sum.hottest_pc.iter().map(|w| format!("{:#x}+{}K:{}{}", w.start, w.len >> 10, w.frames, if w.still { "" } else { "w" })).collect();
+    tracing::info!(
+        "window heat over {frames} frames: in the card's memory {} windows asked for ({} MB), {} in half the frames or more \
+         ({} MB); in the PC's memory {} asked for ({} MB), {} in half the frames or more ({} MB: read over the bus every \
+         frame), of which {} the title did not write ({} MB); hottest in the PC's memory (start+size:frames, w: written): \
+         {}; promoted to the card since the start \
+         (LEONIDA_WINDOWS_HOT): {} ({} MB), card sides of windows {} MB",
+        sum.asked[0].0,
+        sum.asked[0].1 >> 20,
+        sum.hot[0].0,
+        sum.hot[0].1 >> 20,
+        sum.asked[1].0,
+        sum.asked[1].1 >> 20,
+        sum.hot[1].0,
+        sum.hot[1].1 >> 20,
+        sum.hot_still[1].0,
+        sum.hot_still[1].1 >> 20,
+        hottest.join(" "),
+        PROMOTED[0].load(Ordering::Relaxed),
+        PROMOTED[1].load(Ordering::Relaxed) >> 20,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20
     );
 }
 
@@ -1069,6 +1201,152 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// Kachow: from how many frames asked for a window in the PC's memory alone is given a side
+/// in the card's memory (`LEONIDA_WINDOWS_HOT=<frames>`; unset or 0, off: windows keep the side
+/// they were made with).
+///
+/// Windows get a card side as they are made, while [`window_card_most`] has room: the first
+/// ones made, when the world loads, take it all, and those made later (the people who come
+/// into view: their bones, vertices and indices) stay in the PC's memory, where the skinning and
+/// the people's mesh draws read them over the bus (3-5 µs a skinning dispatch, 2.4 GB/s for the
+/// linear depth draws of skinned meshes; nsight-3, 01/12). 512 MB for the first-come windows
+/// gained 2.6 ms of the card and cost the CPU 3 (fenetres-512, 30/11).
+///
+/// With the switch, a window of the PC's memory asked for in that many frames, and in at
+/// least half the frames since it was made ([`is_hot`]), is taken out of the table of windows
+/// ([`promote_hot`]); the next ask makes it again with a side in the card's memory, out of a
+/// budget of its own ([`hot_most`]). What still holds the old one (a list not yet reset, a
+/// descriptor slot) reads it as before, and it is refreshed as before by what holds it; it
+/// goes when nothing does. Windows shaders were declared to write are left where they are.
+fn hot_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LEONIDA_WINDOWS_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The bytes of card sides given to hot windows, on top of [`window_card_most`]
+/// (`LEONIDA_WINDOWS_HOT_MB`, 256): 0 without [`hot_frames`].
+fn hot_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        if hot_frames() == 0 {
+            return 0;
+        }
+        std::env::var("LEONIDA_WINDOWS_HOT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20
+    })
+}
+
+/// Whether a window asked for in `asked` frames, made `age` frames ago, is hot by
+/// [`hot_frames`] = `least`: asked for in that many frames and in half of its frames or more.
+/// Pure, for testing.
+pub(crate) fn is_hot(asked: u64, age: u64, least: u64) -> bool {
+    least > 0 && asked >= least && asked.saturating_mul(2) >= age
+}
+
+/// Title memory taken out of the table to be made again with a card side ([`promote_hot`]):
+/// start and end, by start.
+static HOT: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Since the start: windows promoted, and their bytes.
+static PROMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether `[start, start + len)` lies over memory a hot window was taken out for.
+fn hot_asked(start: u64, len: u64) -> bool {
+    if hot_frames() == 0 {
+        return false;
+    }
+    let hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let end = start + len;
+    hot.range(..end).next_back().is_some_and(|(_, &e)| e > start)
+}
+
+/// A card side for a window made again for being hot: under [`window_card_most`] and
+/// [`hot_most`] together, up to 97 hundredths of the card's budget (the texture queue keeps
+/// the room with `LEONIDA_CARD_RESERVE_BUDGETS=1`).
+fn window_hot_for(size: u64) -> Option<ID3D12Resource> {
+    let most = window_card_most() + hot_most();
+    if most == 0 || !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used.saturating_add(size) > window_usage_limit(budget, true)
+    {
+        window_made(3, size);
+        return None;
+    }
+    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        window_made(4, size);
+        return None;
+    }
+    let buffer = host.uav_buffer(size);
+    match buffer {
+        Some(_) => window_made(0, size),
+        None => {
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+    buffer
+}
+
+/// Once a frame (before a submission, by the submitting thread): the hot windows of the PC's
+/// memory that the hot budget has room for leave the table, so that the next ask makes them
+/// again with a card side ([`hot_frames`]).
+fn promote_hot() {
+    let least = hot_frames();
+    if least == 0 {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    /// At most so many a frame: each is made again and copied in full once.
+    const A_FRAME: usize = 8;
+    let most = window_card_most() + hot_most();
+    let mut room = most.saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed));
+    if room == 0 {
+        return;
+    }
+    // (Through `loose_taking`: threads' memories of their asks are of before.)
+    let mut map = loose_taking();
+    let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut picked: Vec<((u64, u64), u64)> = map
+        .iter()
+        .filter(|(_, s)| {
+            // Once: a window made again without a card side (the card was full) stays as it is,
+            // not taken out and copied again every frame.
+            !hot.contains_key(&s.start)
+                && s.card.is_none()
+                && !s.mapped
+                && s.place.is_none()
+                && !s.written()
+                && is_hot(s.frames_asked.load(Ordering::Relaxed), frame.saturating_sub(s.born), least)
+                && frame.saturating_sub(s.taken.load(Ordering::Relaxed)) >= least
+        })
+        .map(|(key, s)| (*key, s.frames_asked.load(Ordering::Relaxed)))
+        .collect();
+    // The most asked first.
+    picked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut taken = 0;
+    for ((start, len), _) in picked {
+        if taken == A_FRAME || len > room {
+            continue;
+        }
+        if map.remove(&(start, len)).is_some() {
+            hot.insert(start, start + len);
+            room -= len;
+            taken += 1;
+            PROMOTED[0].fetch_add(1, Ordering::Relaxed);
+            PROMOTED[1].fetch_add(len, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -3672,6 +3950,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    promote_hot();
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -3853,6 +4132,9 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            frames_asked: AtomicU64::new(0),
+            born: crate::frame::current(),
+            taken: AtomicU64::new(crate::frame::current()),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -4971,6 +5253,9 @@ impl Shadow {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.window && from < to {
+            self.taken.store(crate::frame::current(), Ordering::Relaxed);
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -6365,8 +6650,13 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
     // (Read first: the lines are shared by all recording threads.)
     let now = crate::host::moment();
-    if shadow.used.load(Ordering::Relaxed) != now {
-        shadow.used.store(now, Ordering::Relaxed);
+    let was = shadow.used.load(Ordering::Relaxed);
+    if was != now
+        && shadow.used.compare_exchange(was, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && was >> 32 != now >> 32
+    {
+        // The first ask of a frame (the exchange lets one thread count it).
+        shadow.frames_asked.fetch_add(1, Ordering::Relaxed);
     }
     if shadow.asked[0].load(Ordering::Relaxed) > address {
         shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -6439,7 +6729,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let side = if hot_asked(start, len) { window_hot_for(len) } else { None };
+    let (buffer, card) = match side.or_else(|| window_card_for(len)) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -7320,5 +7611,56 @@ mod window_memory_tests {
         memory.put(0x1000, 8, (2, 1), &b);
         assert!(memory.get(0x1000, 8, (1, 1)).is_none());
         assert_eq!(memory.get(0x1000, 8, (2, 1)).as_deref(), Some(&2));
+    }
+}
+
+#[cfg(test)]
+mod window_heat_tests {
+    use super::{Heat, heat_summary};
+
+    fn w(start: u64, len: u64, card: bool, frames: u64) -> Heat {
+        Heat { start, len, card, frames, still: true }
+    }
+
+    #[test]
+    fn hot_windows_are_those_asked_for_in_half_the_frames_or_more() {
+        let windows = [
+            w(0x1000_0000, 4 << 20, true, 10),
+            w(0x2000_0000, 256 << 10, false, 10),
+            w(0x3000_0000, 4 << 20, false, 5),
+            w(0x4000_0000, 1 << 20, false, 4),
+            w(0x5000_0000, 2 << 20, false, 0),
+            w(0x6000_0000, 2 << 20, true, 1),
+        ];
+        let s = heat_summary(&windows, 10, 8);
+        assert_eq!(s.asked, [(2, 6 << 20), (3, (256 << 10) + (5 << 20))], "a window not asked for is not counted");
+        assert_eq!(s.hot, [(1, 4 << 20), (2, (256 << 10) + (4 << 20))]);
+        assert_eq!(s.hot_still, s.hot, "nothing written");
+        let mut written = windows;
+        written[2].still = false;
+        assert_eq!(heat_summary(&written, 10, 8).hot_still[1], (1, 256 << 10), "a window the title writes is not still");
+        // Most frames first, then the biggest.
+        assert_eq!(s.hottest_pc, vec![w(0x2000_0000, 256 << 10, false, 10), w(0x3000_0000, 4 << 20, false, 5)]);
+    }
+
+    #[test]
+    fn the_list_is_cut_and_an_odd_span_rounds_its_half_up() {
+        let windows: Vec<Heat> = (0..5).map(|i| w(i << 20, 64 << 10, false, 2 + i)).collect();
+        let s = heat_summary(&windows, 5, 2);
+        // Half of 5 frames is 3: frames 3, 4, 5 and 6 are hot, 2 is not.
+        assert_eq!(s.hot[1].0, 4);
+        assert_eq!(s.hottest_pc.iter().map(|h| h.frames).collect::<Vec<_>>(), vec![6, 5]);
+        assert_eq!(heat_summary(&windows, 0, 2).hot[1].0, 5, "no span: any ask is hot");
+    }
+
+    #[test]
+    fn a_window_is_hot_when_asked_for_often_and_in_half_its_frames() {
+        use super::is_hot;
+        assert!(!is_hot(100, 100, 0), "the switch off: nothing is hot");
+        assert!(is_hot(30, 30, 30));
+        assert!(is_hot(30, 60, 30), "half of its frames is enough");
+        assert!(!is_hot(30, 61, 30), "under half: asked now and then over a long time");
+        assert!(!is_hot(29, 29, 30), "not yet asked for often enough");
+        assert!(is_hot(500, 900, 30));
     }
 }

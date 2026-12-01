@@ -325,6 +325,32 @@ pub(crate) fn passes_ahead_where_sent() -> bool {
 /// The title's view heap whose passes the lists ahead of frames record
 /// ([`passes_ahead`]; 0: none yet), and its slots: the biggest a draw has had
 /// set, as elsewhere (`crate::descriptor::lent_heap`).
+/// Kachow, diagnostics: the title's indirect executions since the last line by shape: one record
+/// without a count buffer, more records without one, one record with one, more with one; then
+/// those of a packed program (their signature sets root constants). On the RTX 2060 an execution
+/// with a count buffer holds the card's command processor ~3 µs where one without takes 0.2
+/// (`fuse::bench::bench_indirect_dispatches`, 01/12).
+#[cfg(feature = "diagnostics")]
+static INDIRECT_SHAPES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The frame line of [`INDIRECT_SHAPES`] over `frames` frames.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn indirect_line(frames: f64) {
+    let n: Vec<f64> = INDIRECT_SHAPES.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    if n.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "the title's indirect executions per frame: {:.0} of one record and {:.0} of more without a count buffer, {:.0} of \
+         one and {:.0} of more with one (each of those holds the card ~3 µs), {:.0} of packed programs",
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4]
+    );
+}
+
 static AHEAD_HEAP: std::sync::Mutex<(usize, u32)> = std::sync::Mutex::new((0, 0));
 /// Held while a list ahead of a frame is recorded: a heap that is let go waits
 /// for it ([`view_heap_gone`]).
@@ -6024,6 +6050,20 @@ impl State {
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
+        }
+        // Kachow: how the title's executions go to the card (`indirect_line`).
+        #[cfg(feature = "diagnostics")]
+        {
+            let at = match (counter.is_some(), max) {
+                (false, 1) => 0,
+                (false, _) => 1,
+                (true, 1) => 2,
+                (true, _) => 3,
+            };
+            INDIRECT_SHAPES[at].fetch_add(1, Ordering::Relaxed);
+            if pack.is_some() {
+                INDIRECT_SHAPES[4].fetch_add(1, Ordering::Relaxed);
+            }
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
