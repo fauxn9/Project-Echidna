@@ -544,7 +544,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value || on_card(fence, value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
             &Ask::Alias(number) => ALIAS_DONE.load(Relaxed) >= number,
@@ -581,7 +581,10 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                if crate::fence::completed(fence as This) < value
+                    && !signals.iter().any(|&(f, v)| f == fence && v >= value)
+                    && !on_card(fence, value)
+                {
                     return Err(next);
                 }
             }
@@ -636,7 +639,13 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            Job::Value(..) | Job::Lists(..) => {}
+            Job::Wait(fence, value) => {
+                // Kachow: met on the card ([`card_waits`]), not by the CPU.
+                if crate::fence::completed(fence as This) < value {
+                    CARD_WAITS[1].fetch_add(1, Relaxed);
+                }
+            }
             // (Met, or a present went ahead of it: the mappings are waited for all the same.)
             Job::Alias(number) => alias_wait(number),
             Job::Run(queue, lists, order) => {
@@ -1021,6 +1030,7 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
+    CARD_WAITS[0].fetch_add(1, Relaxed);
     let always = crate::fence::completed(fence) < value;
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
@@ -1042,8 +1052,44 @@ pub(super) fn present(
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
+/// Kachow, chantier A, step 2: whether a queue's wait for a fence counts as met as soon as the signal that
+/// gets the fence there stands behind a submission already sent to the card (`LEONIDA_CARD_WAITS=1`; off by
+/// default), and not only once the CPU has set the fence, when the relay has landed that submission. What the
+/// waiting queue is given afterwards goes to the card behind it: on one queue by its order; with the compute
+/// queue of the host (`crate::host::compute_queue`) the card waits for it there (`crate::host`). Preparing the
+/// submissions behind the wait still reads title memory as it does behind any flight in the air: what a flight
+/// may write is waited for where it is read (`crate::host::late`).
+fn card_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_CARD_WAITS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a queue's wait for a fence is met once the signal is behind a submission on the card (LEONIDA_CARD_WAITS=1)");
+        }
+        on
+    })
+}
+
+/// [`card_waits`]: the signal of `fence` to `value` stands behind what was sent to the card.
+fn on_card(fence: usize, value: u64) -> bool {
+    card_waits() && crate::host::signal_sent(fence, value)
+}
+
+/// Since the last frame-rate line: the title's queue waits for a fence, and those met on the card
+/// ([`card_waits`]).
+static CARD_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
+    {
+        let [waits, met] = [0, 1].map(|i| CARD_WAITS[i].swap(0, Relaxed) as f64 / frames);
+        if card_waits() {
+            tracing::info!(
+                target: "leonida_gpu::host",
+                "the title's queue waits for fences per frame: {waits:.1}, {met:.1} of them met on the card (LEONIDA_CARD_WAITS=1)"
+            );
+        }
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
     {

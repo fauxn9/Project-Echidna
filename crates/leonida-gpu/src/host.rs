@@ -4539,6 +4539,14 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// Kachow, chantier A, step 2 (`crate::queue` `card_waits`): whether a signal of `fence` to `value` or more
+/// stands in the line of flights ([`late_signal`]): it is set when the flights ahead of it have landed, and the
+/// card runs whatever is sent from now on behind them (one queue keeps its order; the compute queue's flights
+/// keep it too, [`Host::send_lists`]).
+pub(crate) fn signal_sent(fence: usize, value: u64) -> bool {
+    line().line.iter().any(|l| matches!(l, Late::Signal(f, v) if *f == fence && *v >= value))
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
