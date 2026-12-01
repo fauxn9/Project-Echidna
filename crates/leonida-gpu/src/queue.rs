@@ -548,7 +548,7 @@ fn ahead_of_frame(host: &crate::host::Host) {
         AHEAD_WAITED[1].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::capture::op(0, || "RUN the list of ours ahead of the frame (its passes over the heap's views)".to_string());
-        host.execute_late(vec![list], vec![0]);
+        host.execute_ours(vec![list], vec![0]);
     }
 }
 

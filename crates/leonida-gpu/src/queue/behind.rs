@@ -442,8 +442,8 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
     Wait(usize, u64),
-    /// A part of a submission waits for a memory value.
-    Value(crate::list::ValueWait),
+    /// A part of a submission of the queue (its address) waits for a memory value.
+    Value(usize, crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
@@ -484,7 +484,7 @@ impl Work for Job {
     fn ask(&self) -> Option<Ask> {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
-            Job::Value(wait) => Some(Ask::Value(*wait)),
+            Job::Value(_, wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             &Job::Alias(number) => Some(Ask::Alias(number)),
             _ => None,
@@ -533,7 +533,7 @@ impl Work for Job {
             return true;
         }
         match self {
-            Job::Value(wait) => wait.met(),
+            Job::Value(_, wait) => wait.met(),
             _ => true,
         }
     }
@@ -572,12 +572,16 @@ impl Work for Job {
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
-            Job::Value(wait) => {
-                let met = wait.met()
-                    || crate::host::late_met_known(wait) == Some(true)
-                    || hosts().any(|list| crate::host::will_meet(list, wait));
+            Job::Value(queue, wait) => {
+                let mine = || hosts().any(|list| crate::host::will_meet(list, wait));
+                let by_flight = !wait.met() && !mine() && crate::host::late_met_known(wait) == Some(true);
+                let met = by_flight || wait.met() || mine();
                 if !met {
                     return Err(next);
+                }
+                // Kachow, chantier A: met by a flight in the air, which the submission waits for on the card.
+                if by_flight {
+                    behind_writer(*queue, wait);
                 }
             }
             &Job::Wait(fence, value) => {
@@ -639,7 +643,14 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Value(..) | Job::Lists(..) => {}
+            Job::Lists(..) => {}
+            Job::Value(queue, wait) => {
+                // Kachow, chantier A: met by a flight in the air, which the queue's next submission waits for
+                // on the card.
+                if !forced && !wait.met() {
+                    behind_writer(queue, &wait);
+                }
+            }
             Job::Wait(fence, value) => {
                 // Kachow: met on the card ([`card_waits`]), not by the CPU.
                 if crate::fence::completed(fence as This) < value {
@@ -657,7 +668,7 @@ impl Work for Job {
                         // The frame's first: behind the list of its passes
                         // over the heap's views.
                         super::ahead_of_frame(host);
-                        host.execute_late(lists, order)
+                        host.execute_parts(lists, order, &[], crate::host::beside::take_behind(queue))
                     }
                     None => drop(lists),
                 }
@@ -672,7 +683,7 @@ impl Work for Job {
                 match crate::host::host() {
                     Some(host) => {
                         super::ahead_of_frame(host);
-                        host.execute_parts(lists, order, &parts)
+                        host.execute_parts(lists, order, &parts, crate::host::beside::take_behind(queue))
                     }
                     None => drop(lists),
                 }
@@ -1009,7 +1020,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
-            jobs.extend(waits.into_iter().map(Job::Value));
+            jobs.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
             jobs.push(Job::Run(queue, taken, order));
         }
     }
@@ -1078,6 +1089,17 @@ fn on_card(fence: usize, value: u64) -> bool {
 /// Since the last frame-rate line: the title's queue waits for a fence, and those met on the card
 /// ([`card_waits`]).
 static CARD_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Kachow, chantier A (`crate::host::beside`): a wait of `queue` for a memory value that the bottom-of-pipe
+/// write of a flight in the air meets: the queue's next submission waits on the card for that flight.
+fn behind_writer(queue: usize, wait: &crate::list::ValueWait) {
+    if !crate::host::beside::beside() {
+        return;
+    }
+    if let Some((side, value)) = crate::host::writer_of(wait) {
+        crate::host::beside::wait_behind(queue, side, value);
+    }
+}
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {

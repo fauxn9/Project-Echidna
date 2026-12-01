@@ -892,6 +892,9 @@ unsafe impl Send for Own {}
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
+/// Kachow, chantier A (`super::beside`): as [`POOL`], lists of the compute type, for flights of the compute queue.
+static POOL_COMPUTE: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -903,11 +906,18 @@ pub(super) struct Taken {
     own: Own,
     steps: Steps,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// Kachow, chantier A (`super::beside`): the title memory the steps read.
+    reads: Vec<(usize, usize)>,
 }
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// Kachow, chantier A: the title memory the steps read (what flights in the air may still write).
+    pub(super) fn reads(&self) -> &[(usize, usize)] {
+        &self.reads
     }
 
     /// Whether step `i` of `list` is done by this.
@@ -929,7 +939,8 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        let pool = if self.own.list.is_compute() { &POOL_COMPUTE } else { &POOL };
+        pool.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
 
@@ -979,6 +990,7 @@ impl Host {
         // What the CPU leaves out. A copy at its place that still waits for the flights, and that the CPU needs
         // for what it does not leave out, is counted, and with `left_readers_wait` the old wait is due.
         let taken: Steps = chosen.iter().map(|&(i, _)| steps[i]).collect();
+        let reads: Vec<(usize, usize)> = chosen.iter().filter_map(|&(i, _)| reads_writes(&does[i]).map(|(r, _)| r)).collect();
         if (cfg!(feature = "diagnostics") || left_readers_wait())
             && let Some(why) = left_reader(written, runs, &taken)
         {
@@ -1075,7 +1087,9 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
-        let Some(mut own) = self.own_list() else {
+        // (Kachow, chantier A: of the compute type when every list of the submission is, `super::beside`.)
+        let compute = super::beside::beside() && runs.iter().all(|l| l.is_compute());
+        let Some(mut own) = self.own_list_of(compute) else {
             return Err("no host list or buffer for it");
         };
         // The reads by a dispatch for each host copy (`gathers`): the pass,
@@ -1163,19 +1177,26 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
-        Ok(Some(Taken { own, steps: taken, copied }))
+        Ok(Some(Taken { own, steps: taken, copied, reads }))
     }
 
     /// A list of ours open for recording, and its buffer.
+    #[cfg(test)]
     fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        self.own_list_of(false)
+    }
+
+    /// Kachow: [`Host::own_list`], of the compute type if `compute` (chantier A).
+    fn own_list_of(&self, compute: bool) -> Option<Own> {
+        let pool = if compute { &POOL_COMPUTE } else { &POOL };
+        let pooled = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(own) = pooled {
             own.list.reset();
             return Some(own);
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
-        let list = self.new_list().ok()?;
+        let list = self.new_list_of(compute).ok()?;
         Some(Own { list, between, entries: None })
     }
 }

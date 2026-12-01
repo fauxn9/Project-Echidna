@@ -39,11 +39,12 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// after the rest (measured 01/12, ca-ref1 / ca-skip1: ~13.5 ms of a frame's 50.5 on the card).
 ///
 /// Only with lists written down and translated by threads of ours (`LEONIDA_THIN=1`), which know a list's
-/// whole recording before its type is picked (`crate::list::thin`), and with the relay.
+/// whole recording before its type is picked (`crate::list::thin`), and with the relay. `=1`: everything keeps
+/// one queue's order ([`Host::send_lists`]); `=2`: the two queues side by side ([`beside`]).
 pub(crate) fn compute_queue() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("LEONIDA_COMPUTE_QUEUE").is_some_and(|v| v == "1");
+        let asked = std::env::var_os("LEONIDA_COMPUTE_QUEUE").is_some_and(|v| v == "1" || v == "2");
         let on = asked && relay() && crate::list::thin::wanted() && host().is_some_and(|h| h.compute.is_some());
         if asked && !on {
             tracing::warn!("LEONIDA_COMPUTE_QUEUE=1 needs the relay, LEONIDA_THIN=1 and a compute queue: the compute lists stay on the direct queue");
@@ -75,6 +76,15 @@ pub(crate) struct ComputeSide {
     ready: ID3D12Fence,
     done_at: std::sync::atomic::AtomicU64,
     ready_at: std::sync::atomic::AtomicU64,
+    /// Step 4 ([`beside`]): the fence the compute queue signals behind each flight of its own, and the last
+    /// value given (under the submission lock, in the order flights are published and sent).
+    flown: ID3D12Fence,
+    flown_at: std::sync::atomic::AtomicU64,
+    /// The queue the sends up to copies in the card's memory go to, one after the other in the order they were
+    /// taken, and the fence it signals behind each (its last value given, by whoever sends).
+    upload: ID3D12CommandQueue,
+    uploaded: ID3D12Fence,
+    uploaded_at: std::sync::atomic::AtomicU64,
 }
 
 impl ComputeSide {
@@ -86,12 +96,22 @@ impl ComputeSide {
                 ..Default::default()
             })?;
             name(&queue, || "leonida compute queue (the title's compute queue)".into());
+            let upload: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })?;
+            name(&upload, || "leonida sends up queue (copies in the card's memory)".into());
             Ok(ComputeSide {
                 queue,
                 done: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 ready: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 done_at: std::sync::atomic::AtomicU64::new(0),
                 ready_at: std::sync::atomic::AtomicU64::new(0),
+                flown: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                flown_at: std::sync::atomic::AtomicU64::new(0),
+                upload,
+                uploaded: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                uploaded_at: std::sync::atomic::AtomicU64::new(0),
             })
         }
     }
@@ -103,6 +123,12 @@ impl ComputeSide {
 /// Then: preludes of lists of the compute type recorded for the compute queue, and those recorded for the direct
 /// queue (a state a compute queue refuses, a twin, a depth texture; [`HostList::prelude`]).
 pub(crate) static COMPUTE_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Diagnostics: why preludes of lists of the compute type went to the direct queue since the last frame-rate
+/// line: the transitions a compute queue refuses (before, after), a twin's copy (`u32::MAX`, 0), an upload into
+/// a depth texture (`u32::MAX`, 1).
+#[cfg(feature = "diagnostics")]
+static REFUSED: Mutex<Option<std::collections::HashMap<(u32, u32), u64>>> = Mutex::new(None);
 
 /// Whether a compute queue takes `barrier`: one that is not a transition, or a transition between states a
 /// compute queue takes ([`for_compute`]).
@@ -152,6 +178,17 @@ fn compute_line(frames: f64) {
         [0, 1, 2, 3, 4, 5].map(|i| COMPUTE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let [made, again] =
         [0, 1].map(|i| crate::list::thin::COMPUTE_RECORDINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    #[cfg(feature = "diagnostics")]
+    {
+        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut refused: Vec<((u32, u32), u64)> = refused.into_iter().collect();
+        refused.sort_by(|a, b| b.1.cmp(&a.1));
+        if !refused.is_empty() {
+            let top: Vec<String> =
+                refused.iter().take(6).map(|((a, b), n)| format!("{a:#x}->{b:#x}: {:.1}", *n as f64 / frames)).collect();
+            tracing::info!("preludes of compute lists on the direct queue per frame, by what the compute queue refuses: {}", top.join(", "));
+        }
+    }
     tracing::info!(
         "compute queue of the host per frame (LEONIDA_COMPUTE_QUEUE): {sent:.1} flights, {tied:.1} of them waited on the \
          card for the direct queue, {behind:.1} direct flights waited for it; {met:.1} waits of the title met on the card; \
@@ -1345,7 +1382,7 @@ fn create() -> windows::core::Result<Host> {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         // Kachow, chantier A ([`compute_queue`]): made here, where a failure is told at once.
-        let compute = if std::env::var_os("LEONIDA_COMPUTE_QUEUE").is_some_and(|v| v == "1") {
+        let compute = if std::env::var_os("LEONIDA_COMPUTE_QUEUE").is_some_and(|v| v == "1" || v == "2") {
             match ComputeSide::new(&device) {
                 Ok(side) => Some(side),
                 Err(e) => {
@@ -2867,6 +2904,10 @@ struct CardWork {
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
     check: Vec<Prelude>,
+    /// Kachow, chantier A ([`beside`]): as `sync` and `check`, of the compute type: the sends up go to the
+    /// sends up queue, and a flight of the compute queue has its compare there.
+    sync_compute: Vec<Prelude>,
+    check_compute: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -3236,6 +3277,8 @@ struct Handoff {
     parts: Vec<usize>,
     take: Option<CardTake>,
     flown: bool,
+    /// Kachow, chantier A ([`beside`]): where it goes and what it waits for there.
+    flying: Option<Flying>,
     heaps: crate::descriptor::SyncedHeaps,
     heaps_on: bool,
     /// What each of `lists` is, for the card's stamps (`spans`).
@@ -3338,9 +3381,9 @@ struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// The lists of ours the plan recorded (whether the compare, the
-    /// list), given back by `Host::card_done`.
-    lists: Vec<(bool, Prelude)>,
+    /// The lists of ours the plan recorded (whether the compare, whether of the compute type, the list),
+    /// given back by `Host::card_done`.
+    lists: Vec<(bool, bool, Prelude)>,
     /// With [`relay`]: the number of the send to copies in the card's memory
     /// that the submission ran behind ([`QUEUE_ORDER`]).
     sent_as: u64,
@@ -3745,8 +3788,17 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
+}
+
+/// Kachow, chantier A ([`beside`]): [`landable`] with flights on the direct and the compute queue, each
+/// reached when its queue's fence has (`completed`: direct, compute). Still in the order they were sent.
+fn landable_sides(line: &[Option<(Side, u64)>], completed: [u64; 2]) -> usize {
+    line.iter()
+        .position(|f| f.is_some_and(|(side, v)| v > completed[usize::from(side == Side::Compute)]))
+        .unwrap_or(line.len())
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
@@ -3766,7 +3818,20 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{Side, flagged_pieces, landable, landable_sides};
+
+    /// Kachow, chantier A: flights of both queues still land in the order they were sent, each once its own
+    /// queue's fence has reached it.
+    #[test]
+    fn flights_of_both_queues_land_in_the_order_they_were_sent() {
+        // A direct flight (5), its write, a compute flight (2), a direct one (6).
+        let line = [Some((Side::Direct, 5)), None, Some((Side::Compute, 2)), Some((Side::Direct, 6))];
+        assert_eq!(landable_sides(&line, [4, 9]), 0);
+        // The direct queue ran 6, the compute one not 2: the direct flight behind waits.
+        assert_eq!(landable_sides(&line, [6, 1]), 2);
+        assert_eq!(landable_sides(&line, [6, 2]), 4);
+        assert_eq!(landable_sides(&line, [5, 2]), 3);
+    }
 
     /// Two planes are composed into 10 bits only while Streamline presents,
     /// the switch is on and the swap chain took the format.
@@ -3880,6 +3945,10 @@ fn tell_early() -> bool {
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    /// Kachow, chantier A: the queue it runs on and its fence's value there ([`beside`]; without it the
+    /// direct queue and the value of the host's fence).
+    side: Side,
+    value: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
@@ -3899,6 +3968,9 @@ struct Flight {
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
+    /// Kachow, chantier A, step 4 ([`beside`]): the queue it runs on; `fence` is that queue's fence's value
+    /// (the compute queue's `flown`).
+    side: Side,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -4567,6 +4639,36 @@ pub(crate) fn signal_sent(fence: usize, value: u64) -> bool {
     line().line.iter().any(|l| matches!(l, Late::Signal(f, v) if *f == fence && *v >= value))
 }
 
+/// Kachow, chantier A ([`beside`]): the flight in the air whose bottom-of-pipe write meets `wait` (as
+/// [`late_met_known`] finds it): its queue and its fence's value there. `None` if none does, or if the card has
+/// run it already (it is being landed).
+pub(crate) fn writer_of(wait: &crate::list::ValueWait) -> Option<(Side, u64)> {
+    let (address, bytes) = wait.place();
+    let line = line();
+    let mut flight = None;
+    for item in &line.line {
+        match item {
+            Late::Run(f) => flight = Some((f.side, f.fence)),
+            Late::Write(at, crate::queue::Written::Value(v), n) if *at == address && *n >= bytes && wait.holds_for(*v) => {
+                return flight;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Kachow, chantier A ([`beside`]): where a flight goes and what it waits for there ([`Host::flying`]).
+pub(crate) struct Flying {
+    side: Side,
+    /// Its fence's value on its queue.
+    value: u64,
+    /// The highest value of the other queue's flights it waits for.
+    waits: Option<u64>,
+    /// The flights its sends up wait for: the highest value on the direct and the compute queue.
+    sends: [Option<u64>; 2],
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -4683,10 +4785,9 @@ pub(crate) fn release_finished_tables() -> bool {
     let Some(host) = host() else {
         return false;
     };
-    // SAFETY: a plain query.
-    let done = unsafe { host.fence.GetCompletedValue() };
+    let done = host.fences_done();
     // (A removed device says `u64::MAX`: nothing has run.)
-    if done == u64::MAX {
+    if done.contains(&u64::MAX) {
         return false;
     }
     // Taken under the line's lock, let go of after it: giving slots back
@@ -4696,7 +4797,7 @@ pub(crate) fn release_finished_tables() -> bool {
         line.line
             .iter_mut()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.fence <= done => Some(flight),
+                Late::Run(flight) if flight.fence <= done[usize::from(flight.side == Side::Compute)] => Some(flight),
                 _ => None,
             })
             .flat_map(|flight| flight.lists.iter_mut().filter_map(|detached| detached.take_tables()))
@@ -5101,24 +5202,23 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
+                let fences: Vec<Option<(Side, u64)>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
+                        Late::Run(flight) => Some((flight.side, flight.fence)),
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                if completed == u64::MAX && fence_checked() {
+                let completed = host.fences_done();
+                if completed.contains(&u64::MAX) && fence_checked() {
                     drop(line);
                     fail(format_args!("relay: the fence reports the device removed"));
                 }
-                let n = landable(&fences, completed);
+                let n = landable_sides(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(fences[0].unwrap_or((Side::Direct, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -5137,12 +5237,12 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err(target) => {
+            Err((side, target)) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                // SAFETY: the host's fence (or the compute queue's, for a flight of its) and this thread's event.
+                let waited = unsafe { wait_host_fence(host.fence_of(side), target, event, "relay") };
                 if !waited {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -5417,6 +5517,8 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+pub(crate) mod beside;
+use beside::Side;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod buffers_made;
 mod card_steps;
@@ -5468,7 +5570,7 @@ mod late_tests {
         producer.defer_read_back(readback, title.as_mut_ptr(), [16, 2, 32]);
         producer.close();
 
-        let (submitted, sent) = host.submit(&[&producer], &[], true, false).unwrap();
+        let (submitted, sent) = host.submit(&[&producer], &[], true, false, [None, None], false).unwrap();
         // SAFETY: the submission lock is held and the event and fence are
         // ours. The test keeps the producer, upload and destination alive.
         unsafe {
@@ -6029,6 +6131,8 @@ impl Host {
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
+                sync_compute: Vec::new(),
+                check_compute: Vec::new(),
                 fetch: list()?,
                 root,
                 pso,
@@ -6057,7 +6161,7 @@ impl Host {
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         let take = self.card_take(declared, picked, order.as_deref_mut())?;
-        self.card_record(take, order, flown)
+        self.card_record(take, order, flown, None)
     }
 
     /// Kachow: [`Host::card_before`]'s first half (after foxhound 662ed95, from VIctory-NVIDIA, GPL-3.0): what
@@ -6113,15 +6217,26 @@ impl Host {
 
     /// Kachow: [`Host::card_before`]'s second half: the list that sends what was taken goes to the queue (`order`,
     /// if held, is let go once it is there), and the compare of the declared ranges is recorded.
-    fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    ///
+    /// `flying` (Kachow, chantier A, [`beside`]): the list that sends goes to the sends up queue, behind the
+    /// flights in the air that may write what it sends, and the compare is of the type of the flight's queue.
+    fn card_record(
+        &self,
+        take: CardTake,
+        order: Option<std::sync::MutexGuard<'_, u64>>,
+        flown: bool,
+        flying: Option<&Flying>,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake { declared, looked, sent_as, dirty, whole, own } = take;
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut used: Vec<(bool, bool, Prelude)> = Vec::new();
         let mut looks = None;
+        let up_compute = flying.is_some();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let spare = if up_compute { work.sync_compute.pop() } else { work.sync.pop() };
+            let Some(sync) = spare.or_else(|| self.make_prelude_of(up_compute)) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -6213,6 +6328,11 @@ impl Host {
                     }
                     list.Close()?;
                     let lists = vec![Some(list.cast()?)];
+                    if let Some(flying) = flying {
+                        // Kachow, chantier A: to the sends up queue, behind the flights that may write it.
+                        self.send_up(&lists, flying)?;
+                        return Ok(());
+                    }
                     #[cfg(feature = "diagnostics")]
                     let lists = self.stamped_alone(lists, spans::Kind::Up);
                     self.queue.ExecuteCommandLists(&lists);
@@ -6222,7 +6342,7 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            used.push((false, sync));
+            used.push((false, up_compute, sync));
         }
         drop(order);
         let mut plan = CardPlan {
@@ -6284,8 +6404,11 @@ impl Host {
             }
         }
         work.taken = at;
+        // (Kachow: of the compute type for a flight of the compute queue.)
+        let check_compute = flying.is_some_and(|f| f.side == Side::Compute);
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let spare = if check_compute { work.check_compute.pop() } else { work.check.pop() };
+            let Some(check) = spare.or_else(|| self.make_prelude_of(check_compute)) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -6338,7 +6461,7 @@ impl Host {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            plan.lists.push((true, check_compute, check));
         }
         work.out += 1;
         Some(plan)
@@ -6370,8 +6493,13 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        for (check, compute, list) in plan.lists {
+            match (check, compute) {
+                (true, false) => work.check.push(list),
+                (false, false) => work.sync.push(list),
+                (true, true) => work.check_compute.push(list),
+                (false, true) => work.sync_compute.push(list),
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -7011,7 +7139,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        let _ = self.submit(runs, &[], false, false, [None, None], false);
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -7019,7 +7147,7 @@ impl Host {
     /// when invoked from `LEONIDA_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
-        let _ = self.submit(&[list], &[], false, false);
+        let _ = self.submit(&[list], &[], false, false, [None, None], false);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -7029,12 +7157,25 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
-        self.execute_parts(lists, order, &[]);
+        self.execute_parts(lists, order, &[], [None, None]);
+    }
+
+    /// Kachow, chantier A: [`Host::execute_late`] of a list of ours alone (the passes ahead of a frame): with
+    /// the compute queue beside the direct one ([`beside`]) it waits on the card for every flight in the air on
+    /// the compute queue, and every later one there waits for it, as on one queue.
+    pub(crate) fn execute_ours(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        late_threads();
+        self.send_late(lists, order, &[], [None, None], true);
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
-    /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    /// at each place of `order` in `parts` ([`joins`]). `behind` (Kachow, chantier A, [`beside`]): the
+    /// flights on the direct and the compute queue that the waits met before it ask it to run behind.
+    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize], behind: [Option<u64>; 2]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -7045,25 +7186,25 @@ impl Host {
             card_steps::cut_for(&runs)
         } {
             match split(lists, order, cut) {
-                Ok([(lists, order), (more, behind)]) => {
+                Ok([(lists, order), (more, behind_cut)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_parts(lists, order, &first, behind);
+                    self.execute_parts(more, behind_cut, &second, behind);
                 }
-                Err((lists, order)) => self.send_late(lists, order, parts),
+                Err((lists, order)) => self.send_late(lists, order, parts, behind, false),
             }
             return;
         }
-        self.send_late(lists, order, parts);
+        self.send_late(lists, order, parts, behind, false);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize], behind: [Option<u64>; 2], join: bool) {
         // Kachow: published ([`split_send`]) or sent here.
         let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, apart)
+            self.submit(&runs, parts, true, apart, behind, join)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -7083,10 +7224,13 @@ impl Host {
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += order.len();
-            *target = *submitted;
+            if sent.side == Side::Direct {
+                *target = sent.value;
+            }
             items.push(Late::Run(Flight {
                 number: sent.number,
-                fence: *target,
+                fence: sent.value,
+                side: sent.side,
                 lists,
                 order,
                 card: sent.card,
@@ -7128,7 +7272,8 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
+        // (Kachow, chantier A: behind every flight in the air on the compute queue, [`beside`].)
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false, [None, None], true) else {
             return 0;
         };
         let number = sent.number;
@@ -7143,10 +7288,13 @@ impl Host {
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += 1;
-            *target = *submitted;
+            if sent.side == Side::Direct {
+                *target = sent.value;
+            }
             items.push(Late::Run(Flight {
                 number,
-                fence: *target,
+                fence: sent.value,
+                side: sent.side,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -7365,6 +7513,181 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
+    /// Kachow, chantier A: the values the direct queue's fence and the compute queue's flights' fence
+    /// ([`beside`]) have reached.
+    pub(crate) fn fences_done(&self) -> [u64; 2] {
+        // SAFETY: plain queries.
+        unsafe {
+            [
+                self.fence.GetCompletedValue(),
+                self.compute.as_ref().map_or(0, |side| side.flown.GetCompletedValue()),
+            ]
+        }
+    }
+
+    /// Kachow, chantier A: the fence a flight of `side` is reached on ([`beside`]).
+    fn fence_of(&self, side: Side) -> &ID3D12Fence {
+        match (side, &self.compute) {
+            (Side::Compute, Some(compute)) => &compute.flown,
+            _ => &self.fence,
+        }
+    }
+
+    /// Kachow, chantier A ([`beside`]): where a submission goes and what it waits for there. Called under
+    /// the submission lock with what it takes up (`take`) not sent yet: the flights in the air it weighs
+    /// against are those before it; its fence value is given here (the direct queue's under the submission
+    /// lock, the compute queue's beside it), and later flights weigh against it from now on. `steps`: it does
+    /// steps on the card (behind every flight of the other queue); `join`: a list of ours alone or the
+    /// present's copy (behind them all, and every later one of the other queue behind it).
+    #[allow(clippy::too_many_arguments)]
+    fn flying(
+        &self,
+        side: Side,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        take: Option<&CardTake>,
+        textures: &mut (Vec<usize>, Vec<usize>),
+        steps: &[(usize, usize)],
+        join: bool,
+        behind: [Option<u64>; 2],
+        submitted: &mut u64,
+    ) -> Flying {
+        let began = std::time::Instant::now();
+        let done = self.fences_done();
+        let writes = beside::in_pieces(
+            declared
+                .iter()
+                .flat_map(|(_, ranges)| ranges.iter().copied())
+                .chain(picked.written.iter().map(|(_, at, len)| (*at, at + len))),
+        );
+        textures.0.sort_unstable();
+        textures.0.dedup();
+        textures.1.sort_unstable();
+        textures.1.dedup();
+        // Steps on the card read what flights in the air write: behind those of the other queue that may write
+        // what they read.
+        let reads = beside::in_pieces(steps.iter().copied());
+        let does = beside::Does { side, writes: &writes, textures: &textures.0, moved: &textures.1, reads: &reads, all: join };
+        let other = side.other();
+        let other_at = usize::from(other == Side::Compute);
+        let waits = beside::waits_for(&does, done).max(behind[other_at]);
+        if behind[other_at].is_some() {
+            beside::count(4);
+        }
+        if !steps.is_empty() || join {
+            beside::count(5);
+        }
+        // What its sends up write (title memory), and the flights they wait for.
+        let sent = take.map_or_else(Vec::new, |take| {
+            beside::in_pieces(take.dirty.iter().flat_map(|(shadow, ranges)| {
+                let start = shadow.span().0 as usize;
+                ranges.iter().map(move |&(a, b)| (start + a, start + b))
+            }))
+        });
+        let sends = if sent.is_empty() { [None, None] } else { beside::sends_wait_for(&sent, done) };
+        let value = match (side, &self.compute) {
+            (Side::Compute, Some(compute)) => compute.flown_at.fetch_add(1, Ordering::Relaxed) + 1,
+            _ => {
+                *submitted += 1;
+                *submitted
+            }
+        };
+        beside::sent(beside::Aired {
+            side,
+            value,
+            writes,
+            textures: std::mem::take(&mut textures.0),
+            moved: std::mem::take(&mut textures.1),
+            all: join,
+        });
+        beside::STATS[12].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Flying { side, value, waits, sends }
+    }
+
+    /// Kachow, chantier A ([`beside`]): a list that sends up to copies in the card's memory, to the sends up
+    /// queue: behind the flights that may write what it sends, and its value signalled behind it.
+    ///
+    /// # Safety
+    /// A closed list of the compute type; one sender at a time (under [`QUEUE_ORDER`]).
+    unsafe fn send_up(&self, lists: &[Option<ID3D12CommandList>], flying: &Flying) -> windows::core::Result<()> {
+        let Some(side) = &self.compute else {
+            return Err(windows::core::Error::empty());
+        };
+        // SAFETY: as the caller's; our queues and fences.
+        unsafe {
+            if let Some(v) = flying.sends[0] {
+                side.upload.Wait(&self.fence, v)?;
+            }
+            if let Some(v) = flying.sends[1] {
+                side.upload.Wait(&side.flown, v)?;
+            }
+            if flying.sends.iter().any(Option::is_some) {
+                beside::count(3);
+            }
+            side.upload.ExecuteCommandLists(lists);
+            let up = side.uploaded_at.fetch_add(1, Ordering::Relaxed) + 1;
+            side.upload.Signal(&side.uploaded, up)
+        }
+    }
+
+    /// Kachow, chantier A: a flight's lists (in calls cut at `cuts`) and its compare, and its fence's signal at
+    /// `value`. Without [`beside`] (`flying` none): to the direct queue ([`Host::send_lists`]) and the host's
+    /// fence. With it: to the queue of its side, behind the sends up taken so far and the flights of the other
+    /// queue it waits for ([`Host::flying`]).
+    ///
+    /// # Safety
+    /// Closed lists, each of a type its queue runs; one sender at a time.
+    unsafe fn send_flight(
+        &self,
+        lists: &[Option<ID3D12CommandList>],
+        cuts: &[usize],
+        compare: &[Option<ID3D12CommandList>],
+        flying: Option<&Flying>,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        // SAFETY: as the caller's; our queues and fences.
+        unsafe {
+            let (queue, fence) = match (flying, &self.compute) {
+                (Some(f), Some(side)) => {
+                    let (queue, fence, other) = match f.side {
+                        Side::Compute => (&side.queue, &side.flown, &self.fence),
+                        Side::Direct => (&self.queue, &self.fence, &side.flown),
+                    };
+                    queue.Wait(&side.uploaded, side.uploaded_at.load(Ordering::Relaxed))?;
+                    if let Some(v) = f.waits {
+                        queue.Wait(other, v)?;
+                    }
+                    match (f.side, f.waits.is_some()) {
+                        (Side::Compute, tied) => {
+                            beside::count(0);
+                            if tied {
+                                beside::count(1);
+                            }
+                        }
+                        (Side::Direct, true) => beside::count(2),
+                        _ => {}
+                    }
+                    (queue, fence)
+                }
+                _ => (&self.queue, &self.fence),
+            };
+            let direct = std::ptr::eq(queue, &self.queue);
+            let mut from = 0;
+            for &to in cuts.iter().chain([&lists.len()]) {
+                if direct {
+                    self.send_lists(&lists[from..to]);
+                } else {
+                    queue.ExecuteCommandLists(&lists[from..to]);
+                }
+                from = to;
+            }
+            if !compare.is_empty() {
+                queue.ExecuteCommandLists(compare);
+            }
+            queue.Signal(fence, value)
+        }
+    }
+
     /// Kachow, chantier A: `lists` to the card in their order, as one `ExecuteCommandLists` on the direct queue
     /// sends them, but each stretch of lists of the compute type on the host's compute queue ([`compute_queue`]):
     /// the stretch waits on the card for what the direct queue was given before it, and the direct queue waits
@@ -7429,10 +7752,10 @@ impl Host {
         // the wait ends.
         if h.flown && self.card_results_low() {
             let waiting = std::time::Instant::now();
-            sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
+            sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.number < h.number)));
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown, h.flying.as_ref()));
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = h.lists.len();
             h.lists.push(Some(list));
@@ -7458,8 +7781,10 @@ impl Host {
         // The slots that waited for a texture's host copy, before the lists that may read them run.
         crate::descriptor::make_waiting();
         stage.next("sending: the lists");
+        // (Kachow, chantier A: no stamps of the direct queue around a flight of the compute queue.)
+        let direct = h.flying.as_ref().is_none_or(|f| f.side == Side::Direct);
         #[cfg(feature = "diagnostics")]
-        let stamp = stamps::take();
+        let stamp = if direct { stamps::take() } else { None };
         #[cfg(feature = "diagnostics")]
         let compare_at = if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             h.lists.insert(0, Some(ahead));
@@ -7474,26 +7799,18 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
-        let compare_at = self.stamp_between(&mut h.lists, &h.kinds, &mut h.firsts, compare_at);
+        let compare_at = if direct { self.stamp_between(&mut h.lists, &h.kinds, &mut h.firsts, compare_at) } else { compare_at };
         let (lists, compare) = h.lists.split_at(compare_at.unwrap_or(h.lists.len()));
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission lock, in
         // the order of this thread's sends.
-        let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([lists.len()]) {
-                self.send_lists(&lists[from..to]);
-                from = to;
-            }
-            if !compare.is_empty() {
-                self.queue.ExecuteCommandLists(compare);
-            }
-            self.queue.Signal(&self.fence, h.fence)
-        };
+        let signalled = unsafe { self.send_flight(lists, &cuts, compare, h.flying.as_ref(), h.fence) };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp);
-        self.card_sent();
+        if direct {
+            self.card_sent();
+        }
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
@@ -7504,12 +7821,18 @@ impl Host {
     /// `publish` (Kachow, [`split_send`], with `late`): the submission is prepared and published, and the
     /// thread that sends submissions sends it (`Sent::handoff`); else it is sent here, after every one
     /// published.
+    ///
+    /// Kachow, chantier A ([`beside`]): `after`, the flights on the direct and the compute queue the waits
+    /// met before it ask it to run behind; `join`, it runs behind every flight in the air on the other queue
+    /// (a list of ours alone, the present's copy), and every later one there behind it.
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
         parts: &[usize],
         late: bool,
         publish: bool,
+        after: [Option<u64>; 2],
+        join: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -7735,6 +8058,9 @@ impl Host {
         // list the submission names again has the one prelude for all its
         // runs, recorded anew at each, and what a run found stays in it.
         let mut uploaded: Vec<(usize, Vec<crate::texture::Upload>)> = Vec::new();
+        // Kachow, chantier A ([`beside`]): the textures the lists name, and those they move to another state.
+        let mut textures: (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let noting = late && relay() && beside::beside();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             let mut uploads = list.prelude_uploads(&mut batch);
@@ -7748,7 +8074,7 @@ impl Host {
                 None => {}
             }
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, noting.then_some(&mut textures)) {
                 lists.push(Some(prelude));
                 #[cfg(feature = "diagnostics")]
                 kinds.push(spans::Kind::Prelude);
@@ -7793,13 +8119,38 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        // Kachow, chantier A ([`beside`]): the queue the flight goes to, what it waits for there, its fence's
+        // value. All of its lists of the compute type (the title's, the steps ahead of them, the preludes):
+        // the compute queue; else the direct one (stretches of compute lists in it keep one queue's order,
+        // `send_lists`).
+        let beside_on = flown && beside::beside();
+        let side = if beside_on
+            && !lists.is_empty()
+            // SAFETY: plain queries on live lists.
+            && lists.iter().all(|l| l.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE))
+        {
+            Side::Compute
+        } else {
+            Side::Direct
+        };
         // Kachow: published, what goes up is taken here, before the next submission's steps and refreshes
         // write the CPU sides ([`send`]); the list that sends it is recorded by the thread that sends.
-        let (card, take) = if publish {
+        let (card, take, flying) = if publish {
             let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            (None, self.card_take(&declared, &picked, Some(&mut *order)))
+            let take = self.card_take(&declared, &picked, Some(&mut *order));
+            let flying = beside_on.then(|| {
+                self.flying(side, &declared, &picked, take.as_ref(), &mut textures, own.as_ref().map_or(&[][..], |own| own.reads()), join, after, &mut submitted)
+            });
+            (None, take, flying)
+        } else if beside_on {
+            let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            let take = self.card_take(&declared, &picked, Some(&mut *order));
+            let flying =
+                self.flying(side, &declared, &picked, take.as_ref(), &mut textures, own.as_ref().map_or(&[][..], |own| own.reads()), join, after, &mut submitted);
+            let card = take.and_then(|take| self.card_record(take, Some(order), flown, Some(&flying)));
+            (card, None, Some(flying))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            (self.card_before(&declared, &picked, flown), None, None)
         };
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -7808,7 +8159,14 @@ impl Host {
         }
         if publish {
             // Its fence value now, under the lock: what is sent later, by any thread, signals a higher one.
-            *submitted += 1;
+            // (Kachow: given with where it goes, [`Host::flying`].)
+            let (side, value) = match &flying {
+                Some(f) => (f.side, f.value),
+                None => {
+                    *submitted += 1;
+                    (Side::Direct, *submitted)
+                }
+            };
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -7821,12 +8179,13 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let handoff = Handoff {
                 number: this_submission,
-                fence: *submitted,
+                fence: value,
                 lists,
                 firsts,
                 parts: parts.to_vec(),
                 take,
                 flown,
+                flying,
                 heaps: heaps_synced,
                 heaps_on,
                 #[cfg(feature = "diagnostics")]
@@ -7834,6 +8193,8 @@ impl Host {
             };
             let sent = Sent {
                 number: this_submission,
+                side,
+                value,
                 card: None,
                 back,
                 own,
@@ -7872,9 +8233,10 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
-        // When it runs on the card, for the timeline.
+        // When it runs on the card, for the timeline. (Kachow: no stamps of the direct queue around a flight
+        // of the compute queue.)
         #[cfg(feature = "diagnostics")]
-        let stamp = stamps::take();
+        let stamp = if side == Side::Direct { stamps::take() } else { None };
         #[cfg(feature = "diagnostics")]
         let compare_at = if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
@@ -7892,27 +8254,26 @@ impl Host {
         // (`LEONIDA_CARD_SPANS=1`), sent ahead or waited for alike: the last
         // goes with the compare.
         #[cfg(feature = "diagnostics")]
-        let compare_at = self.stamp_between(&mut lists, &kinds, &mut firsts, compare_at);
+        let compare_at =
+            if side == Side::Direct { self.stamp_between(&mut lists, &kinds, &mut firsts, compare_at) } else { compare_at };
         if late {
-            *submitted += 1;
+            let value = match &flying {
+                Some(f) => f.value,
+                None => {
+                    *submitted += 1;
+                    *submitted
+                }
+            };
             let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.send_lists(&lists[from..to]);
-                    from = to;
-                }
-                if !compare.is_empty() {
-                    self.queue.ExecuteCommandLists(compare);
-                }
-                self.queue.Signal(&self.fence, *submitted)
-            };
+            // SAFETY: closed lists; the fences are ours.
+            let signalled = unsafe { self.send_flight(lists, &cuts, compare, flying.as_ref(), value) };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
+            crate::timeline::sent(sending, value, stamp);
+            if side == Side::Direct {
+                self.card_sent();
+            }
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -7931,6 +8292,8 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                side,
+                value,
                 card,
                 back,
                 own,
@@ -8540,6 +8903,18 @@ impl HostList {
         self.compute
     }
 
+    /// Kachow, chantier A: whether this list, of the compute type, only reads a texture (it starts and ends in
+    /// the non-pixel shader resource state) that a direct list left in both shader resource states (`real`):
+    /// it reads it in that state, with no transition. A transition out of the pixel shader resource state is
+    /// one a compute queue refuses, and it was the most common reason its prelude went to the direct queue
+    /// (30 a frame, ca-bs3), where the compute list then waits for all the direct queue was given before.
+    /// Both states are read states: the texture's bytes and layout are those both reads expect.
+    fn reads_as_left(&self, real: u32, first: u32, last: u32) -> bool {
+        const NON_PIXEL: u32 = 0x40;
+        const BOTH: u32 = 0x40 | 0x80;
+        self.compute && beside::beside() && real == BOTH && first == NON_PIXEL && last == NON_PIXEL
+    }
+
     /// The state `state` of `texture` as this list may record it: without what the texture's flags forbid
     /// ([`legal_state`]), and, in a list of the compute type, only what a compute queue takes
     /// ([`for_compute`]), as [`HostList::transition`] tracks it.
@@ -8934,7 +9309,10 @@ impl HostList {
     /// copies `uploads` into their host copies: the title's textures the list
     /// reads that this submission found changed
     /// ([`HostList::prelude_uploads`]).
-    fn prelude(&self, uploads: &[crate::texture::Upload]) -> Option<ID3D12CommandList> {
+    ///
+    /// `noting` (Kachow, chantier A, [`beside`]): the textures the list names, and those this prelude or the
+    /// list move to another state, are added to it (host copies' addresses).
+    fn prelude(&self, uploads: &[crate::texture::Upload], noting: Option<&mut (Vec<usize>, Vec<usize>)>) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -9021,7 +9399,32 @@ impl HostList {
                 }
             }
         }
+        if let Some((named, moved)) = noting {
+            for (key, (first, last, copy)) in states.iter() {
+                named.push(*key);
+                let real = copying.get(key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if (real != *first || first != last) && !self.reads_as_left(real, *first, *last) {
+                    moved.push(*key);
+                }
+            }
+            for (depth, twin, _) in &syncs {
+                for key in [std::sync::Arc::as_ptr(depth) as usize, std::sync::Arc::as_ptr(&twin.colour) as usize] {
+                    named.push(key);
+                    moved.push(key);
+                }
+            }
+            for upload in uploads {
+                let key = std::sync::Arc::as_ptr(&upload.copy) as usize;
+                named.push(key);
+                moved.push(key);
+            }
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+            // Kachow, chantier A: a list of the compute type that only reads a texture left in both read
+            // states by a direct list reads it as it is ([`HostList::reads_as_left`]); it stays in them.
+            if !copying.contains_key(key) && self.reads_as_left(copy.state.load(Ordering::Relaxed), *first, *last) {
+                return None;
+            }
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
@@ -9041,6 +9444,22 @@ impl HostList {
             && to_copy.iter().chain(&barriers).all(compute_takes);
         if self.compute {
             COMPUTE_STATS[if on_compute { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if !on_compute {
+                let mut why = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                let why = why.get_or_insert_with(Default::default);
+                if !syncs.is_empty() {
+                    *why.entry((u32::MAX, 0)).or_default() += 1;
+                }
+                if uploads.iter().any(|u| u.copy.flags() & 0x2 != 0) {
+                    *why.entry((u32::MAX, 1)).or_default() += 1;
+                }
+                for b in to_copy.iter().chain(&barriers).filter(|b| !compute_takes(b)) {
+                    // SAFETY: a transition (`compute_takes` says yes to the others).
+                    let t = unsafe { &b.Anonymous.Transition };
+                    *why.entry((t.StateBefore.0 as u32, t.StateAfter.0 as u32)).or_default() += 1;
+                }
+            }
         }
         let slot = if on_compute { &self.prelude_compute } else { &self.prelude };
         let Some((allocator, list)) =
@@ -12229,6 +12648,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
         compute_line(frames);
+        beside::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         #[cfg(feature = "diagnostics")]
