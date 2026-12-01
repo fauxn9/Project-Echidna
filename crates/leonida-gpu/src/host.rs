@@ -32,6 +32,118 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// Kachow, chantier A (`docs/learnings/calcul-asynchrone.md`): whether the lists the title makes for its compute
+/// queue are host lists of the compute type and run on a compute queue of the host's ([`ComputeSide`];
+/// `LEONIDA_COMPUTE_QUEUE=1`, off by default). On the console the title's two queues run side by side and only
+/// wait for the fences the title puts between them; here everything went to one direct queue, the compute work
+/// after the rest (measured 01/12, ca-ref1 / ca-skip1: ~13.5 ms of a frame's 50.5 on the card).
+///
+/// Only with lists written down and translated by threads of ours (`LEONIDA_THIN=1`), which know a list's
+/// whole recording before its type is picked (`crate::list::thin`), and with the relay.
+pub(crate) fn compute_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LEONIDA_COMPUTE_QUEUE").is_some_and(|v| v == "1");
+        let on = asked && relay() && crate::list::thin::wanted() && host().is_some_and(|h| h.compute.is_some());
+        if asked && !on {
+            tracing::warn!("LEONIDA_COMPUTE_QUEUE=1 needs the relay, LEONIDA_THIN=1 and a compute queue: the compute lists stay on the direct queue");
+        }
+        on
+    })
+}
+
+/// Kachow: a host state as a list of the compute type may name it. A compute queue takes common, vertex and
+/// constant buffer, unordered access, non-pixel shader resource, indirect argument, copy destination and source,
+/// and the acceleration structure's state: a pixel shader resource becomes one of the others, and the states of
+/// rendering, depth, indices, stream out and resolves go (after the old base's prototype, 3427e95f). The state a
+/// list leaves a texture in is where the next list's prelude starts from, on whichever queue that one runs.
+pub(crate) fn for_compute(state: u32) -> u32 {
+    const COMPUTE: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+    const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    let state = if state & PIXEL_SHADER_RESOURCE != 0 { state | NON_PIXEL_SHADER_RESOURCE } else { state };
+    state & COMPUTE
+}
+
+/// Kachow, chantier A: the host's compute queue ([`compute_queue`]) and its fences: `done`, signalled by the
+/// compute queue behind each stretch of its work; `ready`, by the direct queue in front of a stretch that has
+/// to follow what was sent to it before. Their last values, given out by whoever sends (one submission at a
+/// time: the submission lock, or the sending thread in the order of publishing).
+pub(crate) struct ComputeSide {
+    queue: ID3D12CommandQueue,
+    done: ID3D12Fence,
+    ready: ID3D12Fence,
+    done_at: std::sync::atomic::AtomicU64,
+    ready_at: std::sync::atomic::AtomicU64,
+}
+
+impl ComputeSide {
+    fn new(device: &ID3D12Device) -> windows::core::Result<ComputeSide> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })?;
+            name(&queue, || "leonida compute queue (the title's compute queue)".into());
+            Ok(ComputeSide {
+                queue,
+                done: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                ready: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                done_at: std::sync::atomic::AtomicU64::new(0),
+                ready_at: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+    }
+}
+
+/// Kachow, chantier A: since the last frame-rate line, stretches of lists sent to the compute queue, those of
+/// them that waited on the card for the direct queue's work, waits of the direct queue for them, and the title's
+/// fence waits met on the card instead of by the CPU (`crate::queue`).
+pub(crate) static COMPUTE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(test)]
+mod compute_tests {
+    use super::for_compute;
+
+    /// What a list of the compute type records: read states as the non-pixel shader resource, no state of
+    /// rendering or depth, the rest as it is.
+    #[test]
+    fn compute_lists_name_only_what_a_compute_queue_takes() {
+        const RENDER_TARGET: u32 = 0x4;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const DEPTH_READ: u32 = 0x20;
+        const NON_PIXEL: u32 = 0x40;
+        const PIXEL: u32 = 0x80;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        assert_eq!(for_compute(NON_PIXEL | PIXEL), NON_PIXEL);
+        assert_eq!(for_compute(PIXEL), NON_PIXEL);
+        assert_eq!(for_compute(DEPTH_READ | NON_PIXEL | PIXEL), NON_PIXEL);
+        assert_eq!(for_compute(RENDER_TARGET), 0);
+        assert_eq!(for_compute(DEPTH_WRITE), 0);
+        for kept in [0, UNORDERED_ACCESS, NON_PIXEL, COPY_DEST, COPY_SOURCE] {
+            assert_eq!(for_compute(kept), kept);
+        }
+    }
+}
+
+/// For the frame-rate line.
+fn compute_line(frames: f64) {
+    if !compute_queue() {
+        return;
+    }
+    let [sent, tied, behind, met] = [0, 1, 2, 3].map(|i| COMPUTE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [made, again] =
+        [0, 1].map(|i| crate::list::thin::COMPUTE_RECORDINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "compute queue of the host per frame (LEONIDA_COMPUTE_QUEUE): {sent:.1} flights, {tied:.1} of them waited on the \
+         card for the direct queue, {behind:.1} direct flights waited for it; {met:.1} waits of the title met on the card; \
+         {made:.1} recordings translated for it, {again:.2} of them again into a direct list"
+    );
+}
+
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
@@ -64,6 +176,9 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Kachow, chantier A: the compute queue for the title's ([`compute_queue`]), made with
+    /// `LEONIDA_COMPUTE_QUEUE=1`.
+    compute: Option<ComputeSide>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1213,6 +1328,18 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
+        // Kachow, chantier A ([`compute_queue`]): made here, where a failure is told at once.
+        let compute = if std::env::var_os("LEONIDA_COMPUTE_QUEUE").is_some_and(|v| v == "1") {
+            match ComputeSide::new(&device) {
+                Ok(side) => Some(side),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no compute queue on the host (LEONIDA_COMPUTE_QUEUE=1): the compute lists stay on the direct queue");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -1249,6 +1376,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            compute,
         })
     }
 }
@@ -1538,6 +1666,11 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// Kachow, chantier A: a list of the compute type ([`compute_queue`]), for the title's compute queue.
+    compute: bool,
+    /// Kachow: such a list did not close: something recorded into it is one only a direct list takes (the
+    /// caller records the title's list again into a direct one, `crate::list::thin`).
+    bad_close: std::sync::atomic::AtomicBool,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5649,11 +5782,16 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_of(false)
+    }
+
+    /// Kachow: [`Host::new_list`], of the compute type if `compute` ([`compute_queue`]).
+    pub(crate) fn new_list_of(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -5692,18 +5830,12 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude().map(list_prelude));
@@ -5754,6 +5886,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                compute,
+                bad_close: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -7199,6 +7333,58 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
+    /// Kachow, chantier A: `lists` to the card in their order, as one `ExecuteCommandLists` on the direct queue
+    /// sends them, but each stretch of lists of the compute type on the host's compute queue ([`compute_queue`]):
+    /// the stretch waits on the card for what the direct queue was given before it, and the direct queue waits
+    /// for the stretch before anything it is given afterwards. Everything keeps the order of one queue (the
+    /// first step: what runs beside what comes later).
+    ///
+    /// # Safety
+    /// Closed lists, each of the type its queue runs; called by one thread at a time (the submission lock, or
+    /// the sending thread), as the direct queue's own sends are.
+    unsafe fn send_lists(&self, lists: &[Option<ID3D12CommandList>]) {
+        let Some(side) = self.compute.as_ref().filter(|_| compute_queue()) else {
+            // SAFETY: as the caller's.
+            unsafe { self.queue.ExecuteCommandLists(lists) };
+            return;
+        };
+        // SAFETY: a plain query on a live list.
+        let of_compute =
+            |l: &Option<ID3D12CommandList>| l.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let mut from = 0;
+        while from < lists.len() {
+            let compute = of_compute(&lists[from]);
+            let to = (from..lists.len()).find(|&i| of_compute(&lists[i]) != compute).unwrap_or(lists.len());
+            let stretch = &lists[from..to];
+            // SAFETY: as the caller's; our queues and fences.
+            let sent = unsafe {
+                (|| -> windows::core::Result<()> {
+                    if !compute {
+                        self.queue.ExecuteCommandLists(stretch);
+                        return Ok(());
+                    }
+                    let ready = side.ready_at.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.queue.Signal(&side.ready, ready)?;
+                    side.queue.Wait(&side.ready, ready)?;
+                    side.queue.ExecuteCommandLists(stretch);
+                    let done = side.done_at.fetch_add(1, Ordering::Relaxed) + 1;
+                    side.queue.Signal(&side.done, done)?;
+                    self.queue.Wait(&side.done, done)?;
+                    Ok(())
+                })()
+            };
+            if let Err(e) = sent {
+                fail(format_args!("a stretch of lists for the compute queue could not be sent ({e})"));
+            }
+            if compute {
+                COMPUTE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                COMPUTE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                COMPUTE_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            from = to;
+        }
+    }
+
     /// Kachow: [`sender`]'s half of [`Host::submit`] for a published submission ([`split_send`]), without the
     /// submission lock: the list that sends what was taken to copies in the card's memory and the compare,
     /// the wait for the heaps' records, the slots that wait for textures, the lists' sending and the signal.
@@ -7264,7 +7450,7 @@ impl Host {
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([lists.len()]) {
-                self.queue.ExecuteCommandLists(&lists[from..to]);
+                self.send_lists(&lists[from..to]);
                 from = to;
             }
             if !compare.is_empty() {
@@ -7683,7 +7869,7 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    self.send_lists(&lists[from..to]);
                     from = to;
                 }
                 if !compare.is_empty() {
@@ -7748,7 +7934,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                self.send_lists(group);
                 if i + 1 == groups.len() && !compare.is_empty() {
                     self.queue.ExecuteCommandLists(compare);
                 }
@@ -8299,10 +8485,41 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Kachow, chantier A: a list of the compute type with a command only a direct list takes (a twin's
+            // pass, a depth copy): the title's list is recorded again into a direct one (`crate::list::thin`).
+            if self.compute {
+                self.bad_close.store(true, Ordering::Relaxed);
+                // What the debug layer says of it (`LEONIDA_D3D12_DEBUG=1`), the first times.
+                static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+                    let said = host().and_then(|h| h.log_messages());
+                    tracing::warn!(error = %e, said = ?said, "a host list of the compute type did not close");
+                }
+                return;
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+    }
+
+    /// Kachow, chantier A: whether this is a list of the compute type ([`compute_queue`]).
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
+    /// The state `state` of `texture` as this list may record it: without what the texture's flags forbid
+    /// ([`legal_state`]), and, in a list of the compute type, only what a compute queue takes
+    /// ([`for_compute`]), as [`HostList::transition`] tracks it.
+    pub(crate) fn legal(&self, texture: &ID3D12Resource, state: u32) -> u32 {
+        let state = legal_state(texture, state);
+        if self.compute { for_compute(state) } else { state }
+    }
+
+    /// Kachow: whether this list of the compute type did not close (see [`HostList::close`]); asked once a
+    /// recording is translated.
+    pub(crate) fn closed_bad(&self) -> bool {
+        self.bad_close.load(Ordering::Relaxed)
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -8420,6 +8637,8 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        // Kachow: a list of the compute type names only what a compute queue takes.
+        let wanted = if self.compute { for_compute(wanted) } else { wanted };
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -8447,6 +8666,7 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
+        let wanted = if self.compute { for_compute(wanted) } else { wanted };
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -11965,6 +12185,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
+        compute_line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         #[cfg(feature = "diagnostics")]

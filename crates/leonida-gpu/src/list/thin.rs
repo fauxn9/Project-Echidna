@@ -66,6 +66,10 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// Kachow, chantier A: the words are handed over only when the recording closes, so that its type is
+    /// picked knowing all of it ([`Recording::run`]; a list for the compute queue, with
+    /// `crate::host::compute_queue`).
+    hold: bool,
 }
 
 impl Drop for Front {
@@ -89,7 +93,8 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
-        self.recording = Some(Arc::new(Recording::new(kind)));
+        self.hold = kind == 2 && crate::host::compute_queue();
+        self.recording = Some(Arc::new(Recording::new(kind, self.hold)));
         self.closed = false;
         self.submitted = false;
         self.put(RESET, &[pipeline as u64]);
@@ -102,7 +107,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= CHUNK && !self.hold {
             self.hand_over();
         }
     }
@@ -125,7 +130,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= CHUNK && !self.hold {
             self.hand_over();
         }
     }
@@ -189,6 +194,8 @@ pub(crate) struct Recording {
     /// graphics list of the host takes ([`graphics_op`]), and its dispatches so far.
     #[cfg(feature = "diagnostics")]
     seen: Mutex<(bool, u64)>,
+    /// Kachow, chantier A: its words come in one piece, when it closes ([`Front::hold`]).
+    hold: bool,
 }
 
 #[derive(Default)]
@@ -205,7 +212,7 @@ struct Inner {
 }
 
 impl Recording {
-    fn new(kind: u32) -> Self {
+    fn new(kind: u32, hold: bool) -> Self {
         Recording {
             kind,
             inner: Mutex::default(),
@@ -214,6 +221,7 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             seen: Mutex::new((false, 0)),
+            hold,
         }
     }
 
@@ -237,19 +245,47 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, back, first) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
-                if inner.back == 0 {
+                let first = inner.back == 0;
+                if first {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, first)
             };
+            // Kachow, chantier A: the type of the host list, picked for the whole recording, which came in one
+            // piece if it is one for the compute queue ([`Front::hold`]): of the compute type if no call in it
+            // is one only a direct list takes. (Set for every recording: our lists are used again.)
+            let compute = first && self.hold && !scan(&chunk).0;
+            if first {
+                super::set_host_compute(back, compute);
+            }
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire), false);
+            // Kachow: a list of the compute type that did not close (something of ours in it only a direct list
+            // takes): all of the recording again, into a direct list.
+            if compute {
+                COMPUTE_RECORDINGS[0].fetch_add(1, Relaxed);
+            }
+            if compute && closed && super::host_closed_bad(back) {
+                COMPUTE_RECORDINGS[1].fetch_add(1, Relaxed);
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    tracing::warn!(
+                        "a list for the compute queue did not close as a list of the compute type: recorded again into a direct one"
+                    )
+                });
+                super::set_host_compute(back, false);
+                let kept = std::mem::take(&mut held(&self.inner).kept);
+                for stream in kept.iter().chain([&chunk]) {
+                    translate(back, stream, || self.abandoned.load(Acquire), true);
+                }
+                held(&self.inner).kept = kept;
+            }
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             // Kachow (diagnostics): what of the compute queue's recordings a compute list of the host could hold.
@@ -362,6 +398,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Kachow, chantier A: since the last frame-rate line, recordings translated into host lists of the compute
+/// type, and those of them recorded again into a direct list.
+pub(crate) static COMPUTE_RECORDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Kachow (diagnostics): since the last frame-rate line, the recordings of the compute queue's lists with no
 /// call that only a graphics list takes and their dispatches, then those with one and theirs.
 #[cfg(feature = "diagnostics")]
@@ -370,7 +410,6 @@ static KIND_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Kachow: whether a written-down call goes only into a list of the host's graphics kind (a draw or mesh
 /// dispatch, render targets and their clears, the input assembler, the rasterizer and output merger, graphics
 /// root arguments, an indirect execution that draws): a list with one cannot run on a compute queue.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn graphics_op(op: u64, w: &[u64]) -> bool {
     if op == Plain::EXECUTE_INDIRECT as u64 {
         const DISPATCH: u32 = 2;
@@ -397,7 +436,6 @@ pub(crate) fn graphics_op(op: u64, w: &[u64]) -> bool {
 }
 
 /// Kachow: whether `stream` (whole calls) has a call only a graphics list takes, and its dispatches.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn scan(stream: &[u64]) -> (bool, u64) {
     let (mut i, mut graphics, mut dispatches) = (0, false, 0);
     while i < stream.len() {
@@ -780,7 +818,9 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+/// `again` (Kachow, chantier A): the stream is translated a second time, into a list of another type: its
+/// upload memory is the list's already, and stays.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, again: bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -792,6 +832,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             skip = left();
         }
         if op == UPLOAD {
+            if again {
+                continue;
+            }
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
@@ -810,7 +853,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                // SAFETY: a list of ours.
+                let uploads = unsafe { &(*list.cast::<List>()).uploads };
+                let kept = again.then(|| std::mem::take(&mut *held(uploads)));
                 super::reset(list, allocator, w[0] as This);
+                if let Some(kept) = kept {
+                    *held(uploads) = kept;
+                }
             }
             CLOSE => {
                 super::close(list);
@@ -969,6 +1018,35 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    /// Kachow, chantier A: a recording of dispatches alone may go into a list of the compute type; one draw,
+    /// a target or a graphics root argument makes it one for a direct list.
+    #[test]
+    fn a_recording_with_a_graphics_call_is_one_for_a_direct_list() {
+        let call = |op: u64, args: &[u64]| -> Vec<u64> {
+            let mut w = vec![op | (args.len() as u64) << 16];
+            w.extend_from_slice(args);
+            w
+        };
+        let dispatches: Vec<u64> = [
+            call(RESET, &[0]),
+            call(Plain::COMPUTE_CONSTANT as u64, &[0, 7, 0]),
+            call(Plain::DISPATCH as u64, &[4, 1, 1]),
+            call(Plain::DISPATCH_X as u64, &[64, 1, 1, 0]),
+            call(CLOSE, &[]),
+        ]
+        .concat();
+        assert_eq!(scan(&dispatches), (false, 2));
+        for graphics in [
+            call(Plain::DRAW as u64, &[3, 1, 0, 0]),
+            call(Plain::GRAPHICS_CONSTANT as u64, &[0, 1, 0]),
+            call(VIEWPORTS, &[0]),
+            call(Plain::DISPATCH_MESH as u64, &[1, 1, 1]),
+        ] {
+            let with: Vec<u64> = [dispatches[..dispatches.len() - 1].to_vec(), graphics, call(CLOSE, &[])].concat();
+            assert!(scan(&with).0);
+        }
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
@@ -990,7 +1068,7 @@ mod tests {
     #[test]
     fn a_stream_gives_back_what_was_written() {
         let mut f = Front::default();
-        f.recording = Some(Arc::new(Recording::new(0)));
+        f.recording = Some(Arc::new(Recording::new(0, false)));
         f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, Word::word(-7i32), 5]);
         let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
         f.put_with(VIEWPORTS, &[1], &[bytes_of(viewport.as_ptr(), 6)]);

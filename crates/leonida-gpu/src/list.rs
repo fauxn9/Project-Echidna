@@ -134,6 +134,10 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Kachow, chantier A: the type the host side is to be of from the next reset on: the compute type
+    /// (`crate::host::compute_queue`), set by the thread that translates a recording ([`thin`]).
+    #[cfg(windows)]
+    host_compute: bool,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -238,6 +242,16 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Kachow, chantier A: as [`IDLE`], host lists of the compute type (`crate::host::compute_queue`).
+#[cfg(windows)]
+static IDLE_COMPUTE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// The pool of idle host lists of a type.
+#[cfg(windows)]
+fn idle_of(compute: bool) -> &'static std::sync::Mutex<(Vec<Idle>, u64)> {
+    if compute { &IDLE_COMPUTE } else { &IDLE }
+}
+
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
@@ -286,8 +300,14 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_of(false)
+}
+
+/// Kachow: [`fresh_list`] of the compute type if `compute` (chantier A).
+#[cfg(windows)]
+fn fresh_list_of(compute: bool) -> Option<crate::host::HostList> {
     let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = idle_of(compute).lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
@@ -296,8 +316,25 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok()),
     }
+}
+
+/// Kachow, chantier A: list `this` (one of ours) records into a host list of the compute type from its next
+/// reset on, or into a direct one.
+#[cfg(windows)]
+pub(crate) fn set_host_compute(this: This, compute: bool) {
+    // SAFETY: one of our lists, which nobody records into now (the thread that translates it is the caller).
+    unsafe { (*this.cast_mut().cast::<List>()).host_compute = compute };
+}
+
+/// Kachow, chantier A: whether a host side of list `this` (the current one or a part of it cut at a wait) is
+/// of the compute type and did not close (`crate::host::HostList::closed_bad`).
+#[cfg(windows)]
+pub(crate) fn host_closed_bad(this: This) -> bool {
+    // SAFETY: one of our lists, closed by the caller's thread, which translates it.
+    let list = unsafe { &*this.cast::<List>() };
+    list.host.as_ref().is_some_and(|h| h.closed_bad()) || list.earlier.iter().any(|p| p.host.closed_bad())
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -313,14 +350,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let pool = idle_of(host.is_compute());
+        if !ran.contains(&i) || pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
@@ -376,7 +414,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list_of(current.is_compute()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -460,7 +498,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             // Kachow: its reset takes one ([`lazy_lists`]).
             list.host.take()
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list_of(list.host_compute) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is
@@ -555,7 +593,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             // Kachow: its reset takes one ([`lazy_lists`]).
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            // SAFETY: one of our lists.
+            let Some(fresh) = fresh_list_of(unsafe { (*this.cast::<List>()).host_compute }) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is
@@ -711,6 +750,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        host_compute: false,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -770,10 +811,19 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Kachow, chantier A: a host side of the other type than the one wanted goes back to its pool
+        // (nothing of it runs: the list was submitted and has run, or never was).
+        // (Closed, as at every reset: the pool resets it; one of the compute type that did not close is let go.)
+        if list.host.as_ref().is_some_and(|h| h.is_compute() != list.host_compute)
+            && let Some(other) = list.host.take()
+            && !other.closed_bad()
+        {
+            recycle(vec![Detached { host: other, _uploads: Vec::new(), _state: Default::default() }], &[0]);
+        }
         // Kachow: submitted without a host side ([`lazy_lists`]): one from the
         // pool, closed so that the reset below opens it as it opens any.
         if list.host.is_none()
-            && let Some(fresh) = fresh_list()
+            && let Some(fresh) = fresh_list_of(list.host_compute)
         {
             fresh.close();
             list.host = Some(fresh);
@@ -825,7 +875,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(list.legal(texture, wanted)),
             })
         }
         1 => Some(Barrier {
@@ -1109,7 +1159,7 @@ pub fn upscale_inputs(textures: &[*const std::ffi::c_void]) -> Vec<String> {
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
+        let state = list.legal(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
