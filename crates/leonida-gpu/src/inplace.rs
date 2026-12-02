@@ -1537,4 +1537,119 @@ pub(crate) mod tests {
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
+
+    /// Kachow (chantier C): the card's device (the default adapter), for the
+    /// mirror question below; `None` without one.
+    fn card() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()? };
+        device
+    }
+
+    /// Kachow (chantier C): the page pool shows its 64 KiB pages one view each,
+    /// scattered over its sections (census of run cm-sonde: 105,266 views of
+    /// one page, 70 % of the windows' bytes over pages from several places).
+    /// Can the card read such memory where it is, through a mirror of ours: a
+    /// placeholder with one view per page, in the window's order? Asked of
+    /// each opening, on the card (`--ignored`, run on the RTX 2060) and on the
+    /// software adapter. The answer decides whether windows can lose their
+    /// copy in the PC's memory.
+    #[test]
+    #[ignore = "asks the card: cargo test -p leonida-gpu --release --lib inplace::tests::mirror -- --ignored --nocapture"]
+    fn mirror_of_scattered_pages_opened_as_one_heap() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const PAGES: usize = 8;
+        let order = [5usize, 2, 7, 0, 3, 6, 1, 4];
+        for (name, device) in [("card", card()), ("software", warp())] {
+            let Some(device) = device else {
+                eprintln!("{name}: no device");
+                continue;
+            };
+            let _turn = (name == "software").then(crate::indirect::tests::warp_turn);
+            // SAFETY: a section, placeholders and views of the test's own.
+            unsafe {
+                let len = PAGES * K64;
+                let section = mem::CreateFileMappingW(
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                    0,
+                    len as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                // Our whole view of the section, its pages committed there, as
+                // xmem commits a page before it shows it.
+                let whole = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, len).Value as *mut u8;
+                assert!(!whole.is_null());
+                assert!(!mem::VirtualAlloc(whole.cast(), len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                for page in 0..PAGES {
+                    fill(whole.add(page * K64), K64, page as u8 + 1);
+                }
+                let mirror = |pages: &[usize]| -> usize {
+                    let at = VirtualAlloc2(
+                        GetCurrentProcess(),
+                        std::ptr::null(),
+                        pages.len() * K64,
+                        mem::MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                        mem::PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    ) as usize;
+                    assert_ne!(at, 0);
+                    for (i, &page) in pages.iter().enumerate() {
+                        let to = at + i * K64;
+                        if i + 1 < pages.len() {
+                            mem::VirtualFree(to as *mut c_void, K64, mem::MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                        }
+                        let view = MapViewOfFile3(
+                            section,
+                            GetCurrentProcess(),
+                            to as *const c_void,
+                            (page * K64) as u64,
+                            K64,
+                            MEM_REPLACE_PLACEHOLDER,
+                            mem::PAGE_READWRITE,
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        assert_eq!(view.Value as usize, to, "view {i}: {}", std::io::Error::last_os_error());
+                    }
+                    at
+                };
+                let mut rig = Rig::new(&device).unwrap();
+                for (what, pages) in [("one view", &order[..1]), ("two views in the section's order", &[3usize, 4][..]), ("eight views out of order", &order[..])] {
+                    let at = mirror(pages);
+                    let opened = open(&device, From::Part(at, pages.len() * K64));
+                    let mut said = format!("{name}: a mirror of {what} (OpenExistingHeapFromAddress1): {}", hr(&opened));
+                    if let Ok(heap) = &opened {
+                        let placed = place(&device, heap, 0, (pages.len() * K64) as u64);
+                        said += &format!("; buffer {}", hr(&placed));
+                        if let Ok(buffer) = &placed {
+                            let got = rig.fetch(buffer, 0, pages.len() * K64);
+                            let right = got.as_ref().is_ok_and(|got| {
+                                pages.iter().enumerate().all(|(i, &p)| same(whole.add(p * K64), &got[i * K64..(i + 1) * K64]))
+                            });
+                            said += &format!("; the card reads each page in the mirror's order: {right}");
+                            let changed = rig.store(buffer, 16, &[0xee; 32]).is_ok() && same(whole.add(pages[0] * K64 + 16), &[0xee; 32]);
+                            said += &format!("; its write shows in the title's page: {changed}");
+                            fill(whole.add(pages[0] * K64 + 16), 32, pages[0] as u8 + 1);
+                        }
+                    }
+                    eprintln!("{said}");
+                    for i in 0..pages.len() {
+                        mem::UnmapViewOfFile2(GetCurrentProcess(), mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: (at + i * K64) as *mut c_void }, 0);
+                    }
+                    mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+                }
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: whole.cast() });
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
+        }
+    }
 }
