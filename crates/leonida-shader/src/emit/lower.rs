@@ -1600,6 +1600,22 @@ fn legacy_plain() -> u8 {
     })
 }
 
+/// Kachow, diagnostic: `LEONIDA_LEGACY_WHY=<file>` appends one line per legacy product
+/// translated: whether each factor is known a finite number (`bounded`), and what makes it.
+/// Nothing is written unless set.
+fn legacy_why(m: &super::bitcode::Module, a: V, b: V) {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        let path = std::env::var_os("LEONIDA_LEGACY_WHY")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::sync::Mutex::new)
+    }) else {
+        return;
+    };
+    let side = |x: V| format!("{}:{}", if m.bounded(x, 12).is_some() { "b" } else { "u" }, m.describe(x));
+    use std::io::Write;
+    let _ = writeln!(file.lock().unwrap(), "{}{} {} {}", if a == b { "=" } else { "" }, "", side(a), side(b));
+}
+
 /// Kachow: `LEONIDA_FAST_RCP=1` writes `v_rcp_f32` and `v_rcp_iflag_f32` as `fdiv fast 1.0, x`
 /// instead of a division without flags, which the driver must round correctly (an IEEE division:
 /// several instructions and a slow path on NVIDIA). The console's reciprocal is itself an
@@ -5115,6 +5131,7 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        legacy_why(&self.s.m, a, b);
         match legacy_plain() {
             1 => return self.s.m.bin(c, Bin::Mul, a, b),
             2 => {

@@ -451,6 +451,30 @@ impl Module {
         }
     }
 
+    /// Kachow, diagnostic (`LEONIDA_LEGACY_WHY`): what makes `v`, in a word (a `dx.op` code,
+    /// an operation), looking through bitcasts.
+    pub(crate) fn describe(&self, v: V) -> String {
+        if self.float_k(v).is_some() || matches!(v, V::Const(_)) {
+            return "const".into();
+        }
+        let V::Inst(i) = v else { return "arg".into() };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => self.describe(*x),
+            Op::Cast(c, _) => format!("{c:?}"),
+            Op::Bin(b, ..) => format!("{b:?}"),
+            Op::Cmp(..) => "cmp".into(),
+            Op::Select(..) => "select".into(),
+            Op::Extract(x, _) => format!("extract({})", self.describe(*x)),
+            Op::Call(_, args) => match args.first().and_then(|a| self.int_k(*a)) {
+                Some((_, code)) => format!("dx{code}"),
+                None => "call".into(),
+            },
+            Op::Phi(_) => "phi".into(),
+            Op::Load(_) => "load".into(),
+            _ => "other".into(),
+        }
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
