@@ -402,6 +402,8 @@ struct Lower<'a> {
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
+    /// The dwords [`Self::uniform_load`] may still mark in this program.
+    uniform_left: u32,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
@@ -1617,10 +1619,17 @@ fn legacy_why(m: &super::bitcode::Module, a: V, b: V) {
 }
 
 /// Kachow: `LEONIDA_UNIFORM_SMEM=1` marks the dwords scalar loads read from buffers as the
-/// same in every lane ([`Lower::uniform_load`]). Changes the shaders' hashes. Off unless `1`.
-fn uniform_smem() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_UNIFORM_SMEM").is_some_and(|v| v == "1"))
+/// same in every lane ([`Lower::uniform_load`]). Changes the shaders' hashes. `1`: all of
+/// them; a larger number `N`: the first `N` of each program (marking them all makes NVIDIA's
+/// compiler refuse 20 of the 116 hot compute programs, "not enough memory", and the game run
+/// out of memory compiling them again). Off unless set.
+fn uniform_smem() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("LEONIDA_UNIFORM_SMEM").ok().and_then(|v| v.parse::<u32>().ok()) {
+        Some(1) => u32::MAX,
+        Some(n) => n,
+        None => 0,
+    })
 }
 
 /// Kachow: `LEONIDA_FAST_RCP=1` writes `v_rcp_f32` and `v_rcp_iflag_f32` as `fdiv fast 1.0, x`
@@ -2549,6 +2558,7 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
+            uniform_left: uniform_smem(),
             descriptors: x
                 .res
                 .descriptors
@@ -5852,13 +5862,14 @@ impl<'a> Lower<'a> {
     /// (`docs/learnings/carte-nsight-m2.md` § 4). Not in a program with a waterfall loop, whose
     /// descriptors and scalars may differ by lane here.
     fn uniform_load(&mut self, inst: &Inst, reg: Reg, x: V) -> V {
-        if !uniform_smem() || !matches!(reg, Reg::S(_)) || !matches!(inst.fields, Fields::Smem { .. }) {
+        if self.uniform_left == 0 || !matches!(reg, Reg::S(_)) || !matches!(inst.fields, Fields::Smem { .. }) {
             return x;
         }
         let w = &self.x.res.waterfall;
         if !(w.compares.is_empty() && w.reads.is_empty() && w.loads.is_empty()) || !self.s.m.buffer_read(x) {
             return x;
         }
+        self.uniform_left -= 1;
         self.s.flags |= flags::WAVE_OPS;
         let i32t = self.s.t.i32;
         self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
