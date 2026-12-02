@@ -1025,7 +1025,7 @@ impl Module {
                 let base = need[i as usize];
                 let pure = match &inst.op {
                     // (an integer division the select kept away from zero is not one with the new value)
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => is_float(inst.ty),
+                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem | Bin::FDivFast, ..) => is_float(inst.ty),
                     Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
                     Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
                     _ => false,

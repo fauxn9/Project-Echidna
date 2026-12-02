@@ -1583,6 +1583,27 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// Kachow, diagnostic only: `LEONIDA_LEGACY_PLAIN=1` writes the console's legacy products
+/// (`v_mul_legacy_f32`, `v_mac/mad_legacy_f32`: 0 times anything is 0) as the host's plain
+/// multiply and multiply-add. NOT exact: 0 times an infinity or no number gives no number, and
+/// subnormal sources are not flushed. For measuring what the zero rule costs on the card (22 % of
+/// the vector instructions of the frame's costliest programs are legacy products), never for
+/// play. Off unless `1`.
+fn legacy_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_LEGACY_PLAIN").is_some_and(|v| v == "1"))
+}
+
+/// Kachow: `LEONIDA_FAST_RCP=1` writes `v_rcp_f32` and `v_rcp_iflag_f32` as `fdiv fast 1.0, x`
+/// instead of a division without flags, which the driver must round correctly (an IEEE division:
+/// several instructions and a slow path on NVIDIA). The console's reciprocal is itself an
+/// approximation (1 ULP), so neither form is its bits exactly; the integer divisions built on
+/// `v_rcp_iflag_f32` correct the quotient after it. Off unless `1`.
+fn fast_rcp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FAST_RCP").is_some_and(|v| v == "1"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -5088,6 +5109,9 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if legacy_plain() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
@@ -5141,6 +5165,9 @@ impl<'a> Lower<'a> {
     /// is. The same finding as fxceless/victory-fork f6a09d3 (pull request
     /// #1026 there, GPL-3.0).
     fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
+        if legacy_plain() {
+            return self.fmad(a, b, addend);
+        }
         let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
         let fused = self.fmad(a, b, addend);
         let c = self.cur;
@@ -9943,7 +9970,10 @@ impl<'a> Lower<'a> {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                // Kachow: `LEONIDA_FAST_RCP=1`, the division with fast-math flags, which a driver
+                // may take as its approximate reciprocal (`fast_rcp`).
+                let div = if fast_rcp() { Bin::FDivFast } else { Bin::SDiv };
+                let r = self.s.m.bin(c, div, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
