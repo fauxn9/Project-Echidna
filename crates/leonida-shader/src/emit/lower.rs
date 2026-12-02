@@ -1588,10 +1588,16 @@ fn own_bits_on() -> bool {
 /// multiply and multiply-add. NOT exact: 0 times an infinity or no number gives no number, and
 /// subnormal sources are not flushed. For measuring what the zero rule costs on the card (22 % of
 /// the vector instructions of the frame's costliest programs are legacy products), never for
-/// play. Off unless `1`.
-fn legacy_plain() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_LEGACY_PLAIN").is_some_and(|v| v == "1"))
+/// play. `2`: the product with a NaN made 0 (`fcmp uno` and a select, one test fewer than the
+/// form of `FAST_FLOAT`): 0 × an infinity is 0 as on the console; differs from it only for a NaN
+/// factor times a number other than 0 (0 here, NaN there) and the sign of a zero. Off unless set.
+fn legacy_plain() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LEONIDA_LEGACY_PLAIN").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Kachow: `LEONIDA_FAST_RCP=1` writes `v_rcp_f32` and `v_rcp_iflag_f32` as `fdiv fast 1.0, x`
@@ -5109,8 +5115,21 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if legacy_plain() {
-            return self.s.m.bin(c, Bin::Mul, a, b);
+        match legacy_plain() {
+            1 => return self.s.m.bin(c, Bin::Mul, a, b),
+            2 => {
+                // The product, 0 where it is no number: 0 × an infinity or no number is 0
+                // as on the console; a NaN factor times a number other than 0 gives 0
+                // instead of NaN, and a zero may have the other sign.
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                if a == b || self.s.m.bounded(a, 12).is_some() && self.s.m.bounded(b, 12).is_some() {
+                    return m;
+                }
+                let nan = self.s.m.cmp(c, pred::UNO, m, m);
+                let zero = self.s.m.f32(0);
+                return self.s.m.select(c, nan, zero, m);
+            }
+            _ => {}
         }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -5165,7 +5184,7 @@ impl<'a> Lower<'a> {
     /// is. The same finding as fxceless/victory-fork f6a09d3 (pull request
     /// #1026 there, GPL-3.0).
     fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
-        if legacy_plain() {
+        if legacy_plain() == 1 {
             return self.fmad(a, b, addend);
         }
         let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
