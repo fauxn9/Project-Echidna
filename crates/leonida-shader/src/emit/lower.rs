@@ -1616,6 +1616,13 @@ fn legacy_why(m: &super::bitcode::Module, a: V, b: V) {
     let _ = writeln!(file.lock().unwrap(), "{}{} {} {}", if a == b { "=" } else { "" }, "", side(a), side(b));
 }
 
+/// Kachow: `LEONIDA_UNIFORM_SMEM=1` marks the dwords scalar loads read from buffers as the
+/// same in every lane ([`Lower::uniform_load`]). Changes the shaders' hashes. Off unless `1`.
+fn uniform_smem() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_UNIFORM_SMEM").is_some_and(|v| v == "1"))
+}
+
 /// Kachow: `LEONIDA_FAST_RCP=1` writes `v_rcp_f32` and `v_rcp_iflag_f32` as `fdiv fast 1.0, x`
 /// instead of a division without flags, which the driver must round correctly (an IEEE division:
 /// several instructions and a slow path on NVIDIA). The console's reciprocal is itself an
@@ -5810,6 +5817,7 @@ impl<'a> Lower<'a> {
 
     /// Writes VGPR `reg` (or the SGPR of a lane read), under `guard`.
     fn write(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        let x = self.uniform_load(inst, reg, x);
         let x = match (Self::sdwa_dst(inst), reg) {
             (Some((sel, unused)), Reg::V(_)) => self.place_bits(inst, reg, x, sel, unused),
             _ => x,
@@ -5834,6 +5842,26 @@ impl<'a> Lower<'a> {
             _ => x,
         };
         self.vals.insert(new, Val::I32(x));
+    }
+
+    /// Kachow, `LEONIDA_UNIFORM_SMEM=1` ([`uniform_smem`]): a dword a scalar load wrote to an
+    /// SGPR from a buffer read (`rawBufferLoad`, `bufferLoad`), as the first active lane has
+    /// it. The console's scalar load reads one address for the whole wave, so every lane holds
+    /// the same dword; said so (`waveReadLaneFirst`), the host's compiler may keep it in a
+    /// uniform register instead of one per lane, where the hot programs run short of registers
+    /// (`docs/learnings/carte-nsight-m2.md` § 4). Not in a program with a waterfall loop, whose
+    /// descriptors and scalars may differ by lane here.
+    fn uniform_load(&mut self, inst: &Inst, reg: Reg, x: V) -> V {
+        if !uniform_smem() || !matches!(reg, Reg::S(_)) || !matches!(inst.fields, Fields::Smem { .. }) {
+            return x;
+        }
+        let w = &self.x.res.waterfall;
+        if !(w.compares.is_empty() && w.reads.is_empty() && w.loads.is_empty()) || !self.s.m.buffer_read(x) {
+            return x;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
     }
 
     /// The SDWA destination selection: a byte or word, and what the other

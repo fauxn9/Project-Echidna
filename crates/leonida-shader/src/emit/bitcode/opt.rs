@@ -451,6 +451,25 @@ impl Module {
         }
     }
 
+    /// Kachow (`LEONIDA_UNIFORM_SMEM`): whether `v` is a dword of a buffer read
+    /// (`rawBufferLoad`, `bufferLoad`), through bitcasts.
+    pub(crate) fn buffer_read(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => self.buffer_read(*x),
+            Op::Extract(x, _) => match *x {
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Call(_, args) => {
+                        matches!(args.first().and_then(|a| self.int_k(*a)), Some((_, 68 | 139)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Kachow, diagnostic (`LEONIDA_LEGACY_WHY`): what makes `v`, in a word (a `dx.op` code,
     /// an operation), looking through bitcasts.
     pub(crate) fn describe(&self, v: V) -> String {
